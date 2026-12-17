@@ -22,6 +22,7 @@ import time
 
 from dasl_sim.interfaces.gradio import panel
 import mujoco as mj
+from dasl_sim.core.state import SimulationState
 from dasl_sim.visualization.viewer import SimulationViewer
 import numpy as np
 
@@ -64,65 +65,24 @@ names = [
     "Wrist yaw 2",
 ]
 
-# Gradio and MuJoCo run in different execution contexts.
-# This queue lets Gradio submit requests without directly
-# modifying the robot model or simulation data.
-commands = SimpleQueue()
-
-status = "Starting MuJoCo..."
-
-
-# 3. CREATE THE GRADIO CONTROL PANEL
-
-
-from threading import Event
-
-
-# Start with markers visible.
-show_markers = Event()
-show_markers.set()
+# Shared, thread-safe state for the simulation and dashboard.
+state = SimulationState()
 
 
 def toggle_markers(visible):
-    """Change marker visibility without moving the robots."""
-
-    if visible:
-        show_markers.set()
-    else:
-        show_markers.clear()
-
-
-# Display settings are independent of the robot controller.
-# Turning off a visualization must never disable monitoring.
-
-layers = {
-    "Joint labels": True,
-    "Motion mapping": True,
-    "Clearance": True,
-}
-
-details = ("", "", "")
+    """Update marker visibility without moving the robots."""
+    state.set_markers(bool(visible))
 
 
 def set_layers(*values):
-    """Update the visualization preferences from Gradio."""
-
-    global layers
-
-    layers = dict(zip(layers, values))
+    """Update visualization preferences from Gradio."""
+    names = list(state.get_layers())
+    state.set_layers(dict(zip(names, values)))
 
 
 def read_details():
-    """Return only the measurements selected by the user."""
-
-    return "\n\n".join(
-        text
-        for text, enabled in zip(
-            details,
-            layers.values(),
-        )
-        if enabled
-    )
+    """Return the selected live measurements."""
+    return state.read_details()
 
 
 # ============================================================
@@ -305,7 +265,6 @@ def measure(m, d, arms, pairs, dist, origin, lowest):
 
 def main():
 
-    global status
 
     # Load Taeuk's existing simulation settings.
     cfg, _ = scene.v.load_settings(scene.v.REPO / "configs/sim.yaml")
@@ -339,7 +298,6 @@ def main():
     # 5. CREATE OR RESET BOTH CONTROL CHANNELS
     # ========================================================
 
-    global details
 
     # Store the reference positions for displacement.
     origin = None
@@ -406,12 +364,12 @@ def main():
     app = panel(
         home=home,
         names=names,
-        commands=commands,
+        commands=state.commands,
         toggle_markers=toggle_markers,
         set_layers=set_layers,
         read_details=read_details,
-        get_layers=lambda: layers,
-        get_status=lambda: status,
+        get_layers=state.get_layers,
+        get_status=state.get_status,
     )
 
     print("\n===== DASL SCRIPT 28c =====")
@@ -458,8 +416,7 @@ def main():
                 # Read the latest Gradio commands.
                 # --------------------------------------------
 
-                while not commands.empty():
-                    msg = commands.get()
+                for msg in state.drain_commands():
 
                     # A None message represents a reset.
                     if msg is None:
@@ -560,9 +517,11 @@ def main():
                         # Require a reset before continuing.
                         stopped = True
 
-                        status = f"Stopped | {error} | Reset simulation to continue."
+                        state.set_status(
+                            f"Stopped | {error} | Reset simulation to continue."
+                        )
 
-                        print(status)
+                        print(state.get_status())
 
                     else:
                         # ------------------------------------
@@ -598,7 +557,7 @@ def main():
 
                         # Send the latest simulation state
                         # back to the Gradio interface.
-                        status = (
+                        state.set_status(
                             f"Left clutch: "
                             f"{arms[0].hand.clutch.engaged}    "
                             f"Right clutch: "
@@ -616,7 +575,7 @@ def main():
                 # of the robot controller.
 
                 with viewer.lock():
-                    visible = show_markers.is_set()
+                    visible = state.markers_visible()
 
                     # Show or hide the original flange sites.
                     m.site_rgba[tips, 3] = alpha if visible else 0.0
@@ -649,7 +608,7 @@ def main():
                             float(dist.min()),
                         )
 
-                        details = measure(
+                        state.set_details(measure(
                             m,
                             shown,
                             arms,
@@ -657,16 +616,20 @@ def main():
                             dist,
                             origin,
                             lowest,
-                        )
+                        ))
 
                     # Joint labels can be toggled independently
                     # of endpoint markers and movement trails.
 
                 # Build the selected numerical overlays.
                 texts = []
+                active_layers = state.get_layers()
+                current_details = state.get_details()
+                current_status = state.get_status()
+
                 # Display joint names and live angles only
                 # when requested through Gradio.
-                if layers["Joint labels"]:
+                if active_layers["Joint labels"]:
                     with viewer.lock():
                         texts.append(joint_legend(m, shown, arms))
 
@@ -677,31 +640,31 @@ def main():
                         (
                             None,
                             mj.mjtGridPos.mjGRID_BOTTOMLEFT,
-                            status,
+                            current_status,
                             None,
                         )
                     )
 
                 # Display the Cartesian translations
                 # in the upper-right corner.
-                if layers["Motion mapping"]:
+                if active_layers["Motion mapping"]:
                     texts.append(
                         (
                             None,
                             mj.mjtGridPos.mjGRID_TOPRIGHT,
-                            details[1],
+                            current_details[1],
                             None,
                         )
                     )
 
                 # Display clearance and proximity
                 # information in the upper-left corner.
-                if layers["Clearance"]:
+                if active_layers["Clearance"]:
                     texts.append(
                         (
                             None,
                             mj.mjtGridPos.mjGRID_TOPLEFT,
-                            details[2],
+                            current_details[2],
                             None,
                         )
                     )
