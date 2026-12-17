@@ -20,7 +20,7 @@ from importlib import import_module
 from queue import SimpleQueue
 import time
 
-import gradio as gr
+from dasl_sim.interfaces.gradio import panel
 import mujoco as mj
 from dasl_sim.visualization.viewer import SimulationViewer
 import numpy as np
@@ -298,177 +298,6 @@ def measure(m, d, arms, pairs, dist, origin, lowest):
     )
 
 
-def panel():
-    """Build the browser interface for both virtual leaders."""
-
-    def send(*values):
-        """Submit the latest slider and clutch settings."""
-
-        commands.put(values)
-
-    def reset():
-        """Return the simulation and sliders to their start."""
-
-        commands.put(None)
-
-        return [
-            True,
-            True,
-            *home.flatten().tolist(),
-        ]
-
-    with gr.Blocks(title="DASL | Dual leaders") as app:
-        gr.Markdown(
-            "# DASL · Virtual RB-Y1 leaders\n"
-            "Release a slider to move. Angles in degrees."
-        )
-
-        switches = []
-        sliders = []
-
-        # Place both control panels side by side so that
-        # the layout matches the MuJoCo environment.
-        with gr.Row():
-            for k, title in enumerate(
-                [
-                    "Left leader · Orange",
-                    "Right leader · Blue",
-                ]
-            ):
-                with gr.Column():
-                    gr.Markdown("### " + title)
-
-                    # Each leader has its own clutch.
-                    # Releasing a clutch allows its leader
-                    # to move while the follower holds target.
-                    switches.append(
-                        gr.Checkbox(
-                            value=True,
-                            label="Clutch engaged",
-                        )
-                    )
-
-                    for j, label in enumerate(names):
-                        # Experimental slider ranges around
-                        # the initial virtual leader pose.
-                        #
-                        # These ranges can be adjusted later.
-                        radius = [15, 25, 20, 40, 30, 30, 30][j]
-
-                        center = float(home[k, j])
-
-                        sliders.append(
-                            gr.Slider(
-                                minimum=center - radius,
-                                maximum=center + radius,
-                                value=center,
-                                step=1,
-                                label=label,
-                            )
-                        )
-
-        # Keep the input order consistent.
-        #
-        # First two values are clutch states.
-        # Remaining fourteen values are joint angles.
-        # Visualization controls.
-        markers = gr.Checkbox(
-            value=True,
-            label="Show endpoint markers and trails",
-        )
-
-        markers.input(
-            toggle_markers,
-            inputs=markers,
-            queue=False,
-        )
-
-        # Display the original RB-Y1 joint identifiers
-        # beside their corresponding sliders.
-        for i, slider in enumerate(sliders):
-            slider.label = f"J{(i + 7) % 14}  {names[i % 7]}"
-
-        with gr.Row():
-            checks = [
-                gr.Checkbox(
-                    label=key,
-                    value=True,
-                )
-                for key in layers
-            ]
-
-        for check in checks:
-            check.input(
-                set_layers,
-                inputs=checks,
-                queue=False,
-            )
-
-        gr.Markdown(
-            "Each hand drives its own RB5 through "
-            "wrist position. The last three wrist "
-            "axes rotate around that point."
-        )
-
-        # Display all 26 joint angles and the
-        # selected simulation measurements.
-        diagnostics = gr.Textbox(
-            label="Live measurements",
-            lines=14,
-            interactive=False,
-        )
-
-        gr.Timer(0.25).tick(
-            read_details,
-            outputs=diagnostics,
-            queue=False,
-        )
-
-        fields = switches + sliders
-
-        # Send a movement request when the operator
-        # releases a slider.
-        for widget in sliders:
-            widget.release(
-                send,
-                inputs=fields,
-                queue=False,
-            )
-
-        # Clutch changes are transmitted immediately.
-        for switch in switches:
-            switch.input(
-                send,
-                inputs=fields,
-                queue=False,
-            )
-
-        gr.Button("Reset simulation").click(
-            reset,
-            outputs=fields,
-            queue=False,
-        )
-
-        # Display the latest simulation information.
-        info = gr.Textbox(
-            label="Simulation status",
-            interactive=False,
-            lines=4,
-        )
-
-        # Refresh the displayed measurements four
-        # times per second.
-        gr.Timer(0.25).tick(
-            lambda: (
-                status
-                if layers["Clearance"] or "Stopped" in status
-                else status.splitlines()[0]
-            ),
-            outputs=info,
-            queue=False,
-        )
-
-    return app
 
 
 # 4. INITIALIZE THE SIMULATION
@@ -574,7 +403,16 @@ def main():
     # Preserve their original opacity.
     alpha = m.site_rgba[tips, 3].copy()
 
-    app = panel()
+    app = panel(
+        home=home,
+        names=names,
+        commands=commands,
+        toggle_markers=toggle_markers,
+        set_layers=set_layers,
+        read_details=read_details,
+        get_layers=lambda: layers,
+        get_status=lambda: status,
+    )
 
     print("\n===== DASL SCRIPT 28c =====")
     print("Virtual RB-Y1 leaders: 2")
