@@ -263,6 +263,49 @@ def measure(m, d, arms, pairs, dist, origin, lowest):
 # 4. INITIALIZE THE SIMULATION
 
 
+
+def get_leader_joint_limits(model, arms, home):
+    """Read the model's joint limits for both virtual leaders.
+
+    Returns:
+        Array shaped (2, 7, 2), containing degree limits.
+    """
+    limits = []
+
+    for arm in arms:
+        joint_ids = np.asarray(arm.leader, dtype=int)
+
+        if joint_ids.shape != (7,):
+            raise ValueError(
+                f"Expected 7 leader joints, got {joint_ids.shape}"
+            )
+
+        if not np.all(model.jnt_limited[joint_ids]):
+            raise ValueError("A leader joint has no finite model limit")
+
+        joint_limits = np.degrees(model.jnt_range[joint_ids])
+
+        if not np.isfinite(joint_limits).all():
+            raise ValueError("Leader joint limits must be finite")
+
+        if np.any(joint_limits[:, 0] >= joint_limits[:, 1]):
+            raise ValueError("Invalid leader joint range")
+
+        limits.append(joint_limits)
+
+    limits = np.asarray(limits)
+
+    if limits.shape != (2, 7, 2):
+        raise ValueError(f"Unexpected limit shape: {limits.shape}")
+
+    if np.any(home < limits[:, :, 0]) or np.any(
+        home > limits[:, :, 1]
+    ):
+        raise ValueError("A leader home position is outside model limits")
+
+    return limits
+
+
 def main():
 
 
@@ -361,9 +404,18 @@ def main():
     # Preserve their original opacity.
     alpha = m.site_rgba[tips, 3].copy()
 
+    joint_limits = get_leader_joint_limits(m, arms, home)
+
+    print("\n=== LEADER JOINT LIMITS (DEGREES) ===")
+    for side, values in zip(("Left", "Right"), joint_limits):
+        print(f"{side}:")
+        for name, (minimum, maximum) in zip(names, values):
+            print(f"  {name}: {minimum:+.2f} to {maximum:+.2f}")
+
     app = panel(
         home=home,
         names=names,
+        joint_limits=joint_limits,
         commands=state.commands,
         toggle_markers=toggle_markers,
         set_layers=set_layers,

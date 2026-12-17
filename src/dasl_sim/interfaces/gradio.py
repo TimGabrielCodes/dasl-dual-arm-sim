@@ -11,6 +11,7 @@ def panel(
     *,
     home,
     names,
+    joint_limits,
     commands,
     toggle_markers,
     set_layers,
@@ -68,18 +69,15 @@ def panel(
                     )
 
                     for j, label in enumerate(names):
-                        # Experimental slider ranges around
-                        # the initial virtual leader pose.
-                        #
-                        # These ranges can be adjusted later.
-                        radius = [15, 25, 20, 40, 30, 30, 30][j]
-
+                        # Limits come from the loaded MuJoCo
+                        # model, not manually chosen radii.
+                        minimum, maximum = joint_limits[k, j]
                         center = float(home[k, j])
 
                         sliders.append(
                             gr.Slider(
-                                minimum=center - radius,
-                                maximum=center + radius,
+                                minimum=float(minimum),
+                                maximum=float(maximum),
                                 value=center,
                                 step=1,
                                 label=label,
