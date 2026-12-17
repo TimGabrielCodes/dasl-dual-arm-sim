@@ -22,7 +22,7 @@ import time
 
 import gradio as gr
 import mujoco as mj
-import mujoco.viewer
+from dasl_sim.visualization.viewer import SimulationViewer
 import numpy as np
 
 
@@ -597,15 +597,21 @@ def main():
     # ========================================================
 
     try:
-        with mujoco.viewer.launch_passive(
+        # Camera presets from Script 27.
+        def default_camera(cam):
+            scene.camera(cam, top=False)
+
+        def overhead_camera(cam):
+            scene.camera(cam, top=True)
+
+        with SimulationViewer(
             m,
             shown,
+            camera_callback=default_camera,
+            top_camera_callback=overhead_camera,
             show_left_ui=True,
             show_right_ui=True,
         ) as viewer:
-            # Use the aligned operator camera.
-            with viewer.lock():
-                scene.camera(viewer.cam)
 
             while viewer.is_running():
                 start = time.monotonic()
