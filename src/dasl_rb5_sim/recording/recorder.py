@@ -40,19 +40,41 @@ class RecordedSimulation(Simulation):
 
             timestamps, positions = zip(*self.rows)
 
-            np.savez(
-                path,
-                time_s=timestamps,
-                qpos=np.stack(positions),
-                dt=self.dt,
+            self.folder.mkdir(
+                parents=True,
+                exist_ok=True,
             )
+
+            # Never overwrite an existing recording.
+            part = 1
+
+            while True:
+                try:
+                    stream = path.open("xb")
+                    break
+
+                except FileExistsError:
+                    part += 1
+
+                    path = self.folder / (
+                        f"episode_{self.episode:03d}"
+                        f"_part_{part:03d}.npz"
+                    )
+
+            with stream:
+                np.savez(
+                    stream,
+                    time_s=timestamps,
+                    qpos=np.stack(positions),
+                    dt=self.dt,
+                )
 
             print("\n===== EPISODE SAVED =====")
             print("File:", path)
             print("Frames:", len(timestamps))
-            print(f"Duration: {timestamps[-1]:.2f} seconds")
+            print(f"Duration: {timestamps[-1] - timestamps[0]:.2f} seconds")
 
-        self.rows.clear()
+        self.rows[:] = self.rows[-1:]
 
     def close(self):
         """Flush the final episode and always release the viewer."""
@@ -70,6 +92,7 @@ class RecordedSimulation(Simulation):
         self.save_episode()
 
         super().reset()
+        self.rows.clear()
 
         # Record the initial home configuration.
         self.capture()

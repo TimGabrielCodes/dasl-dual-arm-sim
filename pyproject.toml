@@ -21,6 +21,9 @@ recording = [
 hardware = [
     "dynamixel-sdk==4.1.0",
 ]
+optimization = [
+    "scipy>=1.18.1",
+]
 
 [build-system]
 requires = ["uv_build>=0.9,<1"]

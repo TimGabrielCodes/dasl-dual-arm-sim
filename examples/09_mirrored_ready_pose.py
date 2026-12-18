@@ -2,7 +2,8 @@
 
 from dasl_rb5_sim.core.run import run_cli
 
-from importlib import import_module
+from dasl_rb5_sim.scenes import aligned as scene
+from dasl_rb5_sim.inputs import virtual_leader as virtual
 import time
 
 import mujoco as mj
@@ -21,8 +22,7 @@ from dasl_rb5_sim.robots.symmetry import (
 from dasl_rb5_sim.visualization.viewer import SimulationViewer
 
 
-scene = import_module("27_aligned")
-virtual = import_module("21_virtual_leader")
+
 
 
 def main():

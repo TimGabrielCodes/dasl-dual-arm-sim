@@ -9,7 +9,6 @@ No physical robot commands are issued.
 
 from __future__ import annotations
 
-from importlib import import_module
 
 from copy import deepcopy
 
@@ -32,7 +31,8 @@ class Simulation:
         self.workstation = workstation
 
         # Reuse the existing aligned four-arm scene.
-        self.scene = import_module("27_aligned")
+        from ..scenes import aligned
+        self.scene = aligned
 
         # Use the existing DASL teleoperation implementation.
         if workstation is None:

@@ -88,6 +88,7 @@ class WorkstationAdapter(RB5TeleopAdapter):
 
         # Record the actual world mounting position.
         channel.mount = self.workstation.position(side)
+        channel.rotation = self.workstation.rotation(side)
 
         # Compensate for the rotated mounting frame.
         channel.hand = MountedLeader(

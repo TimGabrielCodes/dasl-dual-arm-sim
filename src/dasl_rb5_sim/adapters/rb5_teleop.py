@@ -11,7 +11,6 @@ Original teleoperation implementation:
 This adapter provides simulation control channels only.
 """
 
-from importlib import import_module
 
 
 class RB5TeleopAdapter:
@@ -19,7 +18,8 @@ class RB5TeleopAdapter:
 
     def __init__(self):
         # Reuse our existing four-arm integration.
-        self._control = import_module("25_four_arms")
+        from . import channel
+        self._control = channel
 
         # Script 21 resolves the original teleoperation repository.
         self._leader = self._control.v
