@@ -13,7 +13,7 @@ JOINTS = ("base", "shoulder", "elbow", "wrist1", "wrist2", "wrist3")
 class Channel:
     """One clutch, mapping, limited Cartesian planner and kinematic follower."""
 
-    def __init__(self, m, settings, side, chain):
+    def __init__(self, m, settings, side, chain, *, kinematics_factory=None):
         self.side = side
         self.planner = None
         self.dt = settings.servo.period_s
@@ -24,7 +24,14 @@ class Channel:
         self.leader = [m.joint(n).id for n in chain]
         self.follower = [m.joint(side + "_" + n).id for n in JOINTS]
         self.q = np.array(settings.ready_pose.joints_deg, dtype=float)
-        self.robot = v.RB5Model(np.zeros(3))
+        if kinematics_factory is None:
+            self.robot = v.RB5Model(np.zeros(3))
+        else:
+            from ..kinematics import CheckedKinematics
+
+            self.robot = CheckedKinematics(
+                kinematics_factory(side)
+            )
         self.start, rotation = self.robot.tcp(self.q)
         self.plan = TargetFollower(
             settings, self.robot, np.r_[self.start, zyx_from_rot(rotation)]

@@ -27,6 +27,7 @@ class Simulation:
         workstation=None,
         workstation_clearance=0.020,
         planner_factory=None,
+        kinematics_factory=None,
     ) -> None:
         # Select the requested simulation environment.
         self.workstation = workstation
@@ -47,6 +48,7 @@ class Simulation:
             self.backend = WorkstationAdapter(workstation)
 
         # Read the configured control period.
+        self.backend.kinematics_factory = kinematics_factory
         self.dt = self.backend.period
 
         # Create the MuJoCo environment.
@@ -128,6 +130,9 @@ class Simulation:
 
         # Calculate body and endpoint positions.
         mj.mj_forward(self.model, data)
+        if self.backend.kinematics_factory is not None:
+            for arm in arms:
+                arm.verify(data)
 
         # Validate the initial joint configuration.
         positions = data.qpos[self.model.jnt_qposadr]
@@ -382,6 +387,9 @@ class Simulation:
 
         # Update all body and endpoint positions.
         mj.mj_forward(self.model, trial)
+        if self.backend.kinematics_factory is not None:
+            for arm in candidate_arms:
+                arm.verify(trial)
 
         # Evaluate the existing monitored geometry pairs.
         distances = np.array(

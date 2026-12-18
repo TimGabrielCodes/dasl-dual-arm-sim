@@ -84,6 +84,7 @@ class WorkstationAdapter(RB5TeleopAdapter):
             settings,
             side,
             chain,
+            kinematics_factory=self.kinematics_factory,
         )
 
         # Record the actual world mounting position.

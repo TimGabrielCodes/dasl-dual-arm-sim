@@ -20,6 +20,7 @@ class RB5TeleopAdapter:
         # Reuse our existing four-arm integration.
         from . import channel
         self._control = channel
+        self.kinematics_factory = None
         self.ready_poses = None
 
         # Script 21 resolves the original teleoperation repository.
@@ -72,6 +73,7 @@ class RB5TeleopAdapter:
             settings,
             side,
             chain,
+            kinematics_factory=self.kinematics_factory,
         )
 
     def create_channels(self, model, chains, sides):
