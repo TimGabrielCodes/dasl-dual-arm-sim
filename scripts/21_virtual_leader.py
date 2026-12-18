@@ -125,7 +125,7 @@ def handle(pressed, trigger):
 # ============================================================
 
 
-class VirtualHand:
+class VirtualRBY1Arm:
     """Convert virtual leader readings into RB5 targets."""
 
     def __init__(self, side, settings, start_mm):
@@ -243,9 +243,9 @@ def main():
     start, _ = robot.tcp(settings.ready_pose.joints_deg)
 
     # Create two independent virtual leader hands.
-    left = VirtualHand("left", settings, start)
+    left = VirtualRBY1Arm("left", settings, start)
 
-    right = VirtualHand("right", settings, start)
+    right = VirtualRBY1Arm("right", settings, start)
 
     # Each row represents seven leader joint angles.
     # Row 0 = left arm.

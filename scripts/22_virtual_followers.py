@@ -11,7 +11,7 @@ leader = import_module("21_virtual_leader")
 def targets(settings, start):
     """Smoothly reproduce Script 21 at the configured 50 Hz."""
     left, right = [
-        leader.VirtualHand(side, settings, start.copy()) for side in ("left", "right")
+        leader.VirtualRBY1Arm(side, settings, start.copy()) for side in ("left", "right")
     ]
     q = np.zeros((2, 7))
     q[:, 3] = np.deg2rad(-45)

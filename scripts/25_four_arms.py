@@ -165,7 +165,7 @@ class Channel:
         self.plan = TargetFollower(
             settings, self.robot, np.r_[self.start, zyx_from_rot(rotation)]
         )
-        self.hand = v.VirtualHand(side, settings, self.start.copy())
+        self.hand = v.VirtualRBY1Arm(side, settings, self.start.copy())
 
     def update(self, m, d, angles, pressed):
         self.angles = angles
