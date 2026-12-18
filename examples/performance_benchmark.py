@@ -2,7 +2,8 @@
 
 from dasl_rb5_sim.core.run import run_cli
 
-from time import perf_counter_ns
+from dasl_rb5_sim.analysis.performance import benchmark
+from dasl_rb5_sim.core.run import current_run
 
 import numpy as np
 
@@ -26,96 +27,58 @@ def statistics(name, samples):
 
 def main():
 
-    steps = 2000
-    warmup = 100
-
-    total_times = []
-    collision_times = []
-
     with Simulation(
         viewer=False,
         workstation=SideBySide(),
     ) as sim:
 
-        period_ms = sim.dt * 1000
-        monitor = sim.workstation_monitor
+        # Run the reusable performance benchmark.
+        result = benchmark(sim)
 
-        print("\n===== DASL RB5 PERFORMANCE BENCHMARK =====")
-        print("Mode: Headless")
-        print("Hardware commands: NONE")
-        print("Benchmark steps:", steps)
-        print("Warm-up steps:", warmup)
-        print("Control frequency:", 1 / sim.dt, "Hz")
-        print("Control period:", period_ms, "ms")
-        print("Inter-arm pairs:", len(sim.pairs))
-        print("Workstation pairs:", len(monitor.pairs))
+        total = result["cycle_ms"]
+        collision = result["workstation_ms"]
+        period_ms = result["budget_ms"]
 
-        home = sim.observe()["leader_positions"]
+        steps = len(total)
 
-        # Measure the actual workstation monitoring operation.
-        original_nearest = monitor.nearest
-
-        def timed_nearest(data):
-            start = perf_counter_ns()
-
-            result = original_nearest(data)
-
-            elapsed = (perf_counter_ns() - start) / 1e6
-
-            collision_times.append(elapsed)
-
-            return result
-
-        monitor.nearest = timed_nearest
-
-        try:
-            for frame in range(warmup + steps):
-
-                # Exercise both channels continuously.
-                t = frame * sim.dt
-
-                offset = np.deg2rad(5) * np.sin(
-                    2 * np.pi * t / 5
-                )
-
-                targets = home.copy()
-
-                targets[0, 3] += offset
-                targets[1, 3] += offset
-
-                start = perf_counter_ns()
-
-                result = sim.step(targets)
-
-                elapsed = (perf_counter_ns() - start) / 1e6
-
-                if not result["accepted"]:
-                    raise RuntimeError(result["reason"])
-
-                if frame >= warmup:
-                    total_times.append(elapsed)
-
-        finally:
-            monitor.nearest = original_nearest
-
-        assert len(collision_times) == warmup + steps
-
-        # Exclude warm-up measurements.
-        collision_times = collision_times[warmup:]
-
-        total = np.asarray(total_times)
-        collision = np.asarray(collision_times)
-
-        statistics("COMPLETE SIMULATION STEP", total)
-
-        statistics("WORKSTATION MONITORING", collision)
-
-        statistics(
-            "REMAINING SIMULATION COMPUTATION",
-            total - collision,
+        # Preserve all raw benchmark measurements.
+        path = current_run().file(
+            "benchmarks",
+            "performance",
+            ".npz",
         )
 
-        misses = np.count_nonzero(total > period_ms)
+        np.savez_compressed(path, **result)
+
+        print("Saved", path)
+        print("Control period (ms)", period_ms)
+
+        statistics(
+            "CONTROLLER",
+            result["controller_ms"],
+        )
+
+        statistics(
+            "SIMULATION STEP",
+            result["step_ms"],
+        )
+
+        statistics(
+            "FULL CYCLE",
+            total,
+        )
+
+        statistics(
+            "WORKSTATION MONITORING",
+            collision,
+        )
+
+        statistics(
+            "OTHER SIMULATION WORK",
+            result["step_ms"] - collision,
+        )
+
+        misses = result["overruns"]
 
         print("\n===== CONTROL PERIOD ANALYSIS =====")
 
