@@ -24,10 +24,10 @@ from queue import SimpleQueue
 import mujoco as mj
 import numpy as np
 
-from dasl_arms_sim.core.soft_limits import MotionRejected, find_safe_step
-from dasl_arms_sim.core.state import SimulationState
-from dasl_arms_sim.interfaces.gradio import panel
-from dasl_arms_sim.visualization.viewer import SimulationViewer
+from dasl_rb5_sim.core.soft_limits import MotionRejected, find_safe_step
+from dasl_rb5_sim.core.state import SimulationState
+from dasl_rb5_sim.interfaces.gradio import panel
+from dasl_rb5_sim.visualization.viewer import SimulationViewer
 
 # 1. REUSE OUR EXISTING ROBOTICS IMPLEMENTATION
 

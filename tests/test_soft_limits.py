@@ -2,7 +2,7 @@
 
 import unittest
 
-from dasl_arms_sim.core.soft_limits import (
+from dasl_rb5_sim.core.soft_limits import (
     MotionRejected,
     find_safe_step,
 )

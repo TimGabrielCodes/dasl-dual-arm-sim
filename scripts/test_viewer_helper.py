@@ -8,7 +8,7 @@ import time
 
 import mujoco
 
-from dasl_arms_sim.visualization.viewer import SimulationViewer
+from dasl_rb5_sim.visualization.viewer import SimulationViewer
 
 XML = """
 <mujoco model="viewer_smoke_test">
