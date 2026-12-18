@@ -18,3 +18,10 @@ visualization = [
 recording = [
     "imageio-ffmpeg>=0.8.2",
 ]
+hardware = [
+    "dynamixel-sdk==4.1.0",
+]
+
+[build-system]
+requires = ["uv_build>=0.9,<1"]
+build-backend = "uv_build"

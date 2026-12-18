@@ -1,0 +1,268 @@
+"""Physical RB-Y1 input for the simulated DASL workstation.
+
+Extends the original DASL leader communication interface
+to support both physical leader arms.
+
+Hardware communication is read-only.
+"""
+
+import argparse
+import time
+
+import numpy as np
+
+from dasl_rb5_sim import Simulation
+from dasl_rb5_sim.core.run import run_cli
+from dasl_rb5_sim.scenes.side_by_side import SideBySide
+
+
+# Reuse the original DASL teleoperation implementation.
+try:
+    from dasl_rb5_sim._teleop import leader as api
+
+except ModuleNotFoundError as exc:
+    if exc.name != "dasl_rb5_sim._teleop":
+        raise
+
+    from teleop import leader as api
+
+
+class CheckedPackets:
+    """Preserve communication and device error reporting."""
+
+    def __init__(self, handler):
+        self.handler = handler
+
+    def __getattr__(self, name):
+        """Forward existing SDK functionality."""
+        return getattr(self.handler, name)
+
+    def readRx(self, port, device, length):
+        """Validate individual joint responses."""
+
+        data, status, error = self.handler.readRx(
+            port, device, length
+        )
+
+        if status or error or len(data) != length:
+            raise OSError(
+                f"Invalid joint response from ID {device}"
+            )
+
+        return data, status, error
+
+    def read4ByteTxRx(self, port, device, address):
+        """Validate physical handle responses."""
+
+        reply = self.handler.read4ByteTxRx(
+            port, device, address
+        )
+
+        if reply[1] or reply[2]:
+            raise OSError(
+                f"Invalid handle response from ID {device}"
+            )
+
+        return reply
+
+
+class DualRBY1Leader(api.LeaderArm):
+    """Extend the original leader reader for dual-arm use."""
+
+    def __init__(self, port):
+        # Preserve the original connection implementation.
+        super().__init__(port)
+
+        self.ph = CheckedPackets(self.ph)
+
+    def open(self, left_tool=True):
+        """Initialize both physical arms and handles."""
+
+        if not left_tool or list(api.JOINT_IDS) != list(range(7)):
+            raise ValueError(
+                "Expected two handles and right IDs 0 through 6"
+            )
+
+        # Reuse the original hardware initialization.
+        errors = super().open(left_tool=True)
+
+        if errors:
+            return errors
+
+        # Extend the original synchronized reader with
+        # the seven additional left-arm encoders.
+        for i in range(7, 14):
+
+            _, status, error = self.ph.ping(
+                self.port, i
+            )
+
+            if status or error or not self.sync.addParam(i):
+                return [
+                    f"Cannot initialize left joint {i}"
+                ]
+
+        return []
+
+    def read_frame(self):
+        """Return both leader positions and clutch states.
+
+        Joint positions are expressed in radians.
+
+        Row 0 contains the left leader.
+        Row 1 contains the right leader.
+        """
+
+        # The inherited method performs one synchronized
+        # request containing all fourteen joint encoders.
+        right = super().read_joints_rad()
+
+        if right is None:
+            raise OSError("Joint read failed")
+
+        # Retrieve the additional left-arm measurements
+        # from the same synchronized response.
+        ticks = []
+
+        for i in range(7, 14):
+
+            key = (
+                i,
+                api.ADDR_PRESENT_POSITION,
+                api.LEN_PRESENT_POSITION,
+            )
+
+            if not self.sync.isAvailable(*key):
+                raise OSError(
+                    f"Missing left joint {i}"
+                )
+
+            ticks.append(
+                api.to_signed32(
+                    self.sync.getData(*key)
+                )
+            )
+
+        left = (
+            np.array(ticks)
+            / api.TICKS_PER_REV
+            * 2
+            * np.pi
+        )
+
+        # Reuse both original handle-reading methods.
+        buttons = []
+
+        for raw in (
+            self.read_left_button_raw(),
+            self.read_button_raw(),
+        ):
+
+            if (
+                raw is None
+                or ((raw >> 8) & 255) not in (0, 1)
+            ):
+                raise OSError("Invalid clutch reading")
+
+            buttons.append(bool(raw & 256))
+
+        return np.stack([left, right]), tuple(buttons)
+
+
+def drive(sim, read):
+    """Connect physical leader measurements to MuJoCo."""
+
+    print("Release both handles and hold still until READY.")
+
+    ready = False
+
+    while sim.is_running():
+
+        start = time.monotonic()
+
+        q, buttons = read()
+
+        if time.monotonic() - start > 0.1:
+            raise TimeoutError("Stale leader frame")
+
+        # Prevent engagement during initialization.
+        if not ready and any(buttons):
+            sim.render()
+
+        else:
+            result = sim.step(
+                q,
+                clutches=buttons,
+            )
+
+            if not result["accepted"]:
+                raise RuntimeError(result["reason"])
+
+            actual = result["observation"][
+                "leader_positions"
+            ]
+
+            if (
+                not ready
+                and np.max(np.abs(actual - q))
+                < np.deg2rad(0.5)
+            ):
+                ready = True
+
+                print(
+                    "READY | Hold each button to "
+                    "engage its follower."
+                )
+
+        elapsed = time.monotonic() - start
+
+        time.sleep(
+            max(0, sim.dt - elapsed)
+        )
+
+
+def main():
+    """Launch the physical leader workstation."""
+
+    parser = argparse.ArgumentParser()
+
+    parser.add_argument(
+        "--port",
+        default="/dev/rby1_leader_arm",
+    )
+
+    args = parser.parse_args()
+
+    if api.read_latency_timer(args.port) != 1:
+        raise SystemExit(
+            "Check leader port and FTDI "
+            "latency_timer (1 ms required)"
+        )
+
+    with Simulation(
+        viewer=True,
+        workstation=SideBySide(),
+        workstation_clearance=0.020,
+    ) as sim:
+
+        bus = DualRBY1Leader(args.port)
+
+        try:
+            errors = bus.open()
+
+            if errors:
+                raise OSError(str(errors))
+
+            drive(sim, bus.read_frame)
+
+        finally:
+            # Reuse the original connection cleanup.
+            bus.close()
+
+
+if __name__ == "__main__":
+    try:
+        run_cli(main)
+
+    except KeyboardInterrupt:
+        print("Stopped.")
