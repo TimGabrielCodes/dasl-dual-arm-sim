@@ -1,4 +1,4 @@
-"""Regression tests for RB5 collision monitoring."""
+"""Regression tests for RB5 self-collision monitoring."""
 
 import unittest
 from unittest.mock import patch
@@ -13,7 +13,7 @@ from dasl_rb5_sim.scenes.side_by_side import SideBySide
 class CollisionTests(unittest.TestCase):
 
     def test_folded_elbows(self):
-        """Detect actual mesh penetration on both arms."""
+        """Detect actual geometric overlap on both arms."""
 
         with Simulation(workstation=SideBySide()) as sim:
 
@@ -27,7 +27,7 @@ class CollisionTests(unittest.TestCase):
                 ("right", 165),
             ):
 
-                # Create an independent test configuration.
+                # Keep the accepted simulation state untouched.
                 trial = mj.MjData(sim.model)
 
                 trial.qpos[:] = sim.data.qpos
@@ -46,7 +46,7 @@ class CollisionTests(unittest.TestCase):
                 )
 
     def test_extra_rule(self):
-        """Verify custom clearance requirements."""
+        """Reject an initial pose using a custom rule."""
 
         def rule(distance):
 
@@ -66,7 +66,7 @@ class CollisionTests(unittest.TestCase):
             )
 
     def test_rollback(self):
-        """Reject a movement without corrupting state."""
+        """Verify state preservation and recovery."""
 
         with Simulation(
             collision_monitor=lambda distance: None,
@@ -83,15 +83,10 @@ class CollisionTests(unittest.TestCase):
                 "extra",
                 return_value="Held",
             ):
-
                 result = sim.step(q)
 
                 self.assertFalse(result["accepted"])
-
-                self.assertEqual(
-                    result["reason"],
-                    "Held",
-                )
+                self.assertEqual(result["reason"], "Held")
 
             np.testing.assert_array_equal(
                 sim.data.qpos,
