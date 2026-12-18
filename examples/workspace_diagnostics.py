@@ -9,39 +9,12 @@ from dasl_rb5_sim import Simulation
 from dasl_rb5_sim.scenes.side_by_side import SideBySide
 
 from dasl_rb5_sim.interfaces.workstation_gradio import (
-    GradioInterface,
+    DiagnosticInterface,
 )
 
-from dasl_rb5_sim.safety.workspace import (
+from dasl_rb5_sim.diagnostics.workspace import (
     WorkspaceDiagnostics,
 )
-
-
-class DiagnosticInterface(GradioInterface):
-    """Extend Gradio with live workspace restriction feedback."""
-
-    def __init__(self, sim, diagnostics):
-        super().__init__(sim)
-
-        self.diagnostics = diagnostics
-
-    def tick(self):
-        """Execute the normal simulation and inspect the result."""
-
-        super().tick()
-
-        # Preserve collision and joint-limit rejection messages.
-        if self.hold:
-            return
-
-        messages = self.diagnostics.inspect()
-
-        with self.lock:
-            self.status = (
-                self.status
-                + "\n"
-                + "\n".join(messages)
-            )
 
 
 def main():
@@ -101,18 +74,8 @@ def main():
 
         print("Hardware commands: NONE")
 
-        diagnostics = WorkspaceDiagnostics(sim)
-
-        try:
-            interface = DiagnosticInterface(
-                sim,
-                diagnostics,
-            )
-
-            interface.run()
-
-        finally:
-            diagnostics.close()
+        with WorkspaceDiagnostics(sim) as diagnostics:
+            DiagnosticInterface(sim, diagnostics).run()
 
 
 if __name__ == "__main__":

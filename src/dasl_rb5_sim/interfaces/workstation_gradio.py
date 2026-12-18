@@ -399,3 +399,30 @@ class GradioInterface:
         finally:
             app.close()
             print("Gradio interface closed.")
+
+
+class DiagnosticInterface(GradioInterface):
+    """Extend Gradio with live workspace restriction feedback."""
+
+    def __init__(self, sim, diagnostics):
+        super().__init__(sim)
+
+        self.diagnostics = diagnostics
+
+    def tick(self):
+        """Execute the normal simulation and inspect the result."""
+
+        super().tick()
+
+        # Preserve collision and joint-limit rejection messages.
+        if self.hold:
+            return
+
+        messages = self.diagnostics.inspect()
+
+        with self.lock:
+            self.status = (
+                self.status
+                + "\n"
+                + "\n".join(messages)
+            )
