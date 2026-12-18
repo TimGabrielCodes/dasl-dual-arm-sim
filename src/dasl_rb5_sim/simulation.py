@@ -1,0 +1,141 @@
+"""Public simulation interface for Dasl-RB5-Sim.
+
+Supports headless execution and optional MuJoCo visualization.
+"""
+
+from __future__ import annotations
+
+import mujoco as mj
+
+from dasl_rb5_sim.core.engine import Simulation as SimulationEngine
+
+
+class Simulation(SimulationEngine):
+    """DASL RB5 simulation with optional graphical visualization."""
+
+    def __init__(self, *, viewer: bool = False):
+        # Initialize viewer attributes before the engine calls reset.
+        self._viewer_enabled = viewer
+        self._viewer = None
+        self._display_data = None
+        self._closed = False
+
+        super().__init__()
+
+    def __enter__(self):
+        """Open the optional viewer when entering the context."""
+        if self._closed:
+            raise RuntimeError("Simulation has already been closed.")
+
+        if self._viewer_enabled:
+            self.open_viewer()
+
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        """Release graphical resources automatically."""
+        self.close()
+
+    def open_viewer(self):
+        """Launch the existing reusable MuJoCo viewer."""
+        if self._closed:
+            raise RuntimeError("Simulation is closed.")
+
+        if self._viewer is not None:
+            return
+
+        # Import graphical dependencies only when requested.
+        from dasl_rb5_sim.visualization.viewer import SimulationViewer
+
+        # Maintain a stable data object for the graphical viewer.
+        self._display_data = mj.MjData(self.model)
+
+        self._display_data.qpos[:] = self.data.qpos
+        self._display_data.time = self.data.time
+
+        mj.mj_forward(self.model, self._display_data)
+
+        # Reuse the existing aligned camera configurations.
+        def default_camera(cam):
+            self.scene.camera(cam, top=False)
+
+        def overhead_camera(cam):
+            self.scene.camera(cam, top=True)
+
+        viewer = SimulationViewer(
+            self.model,
+            self._display_data,
+            camera_callback=default_camera,
+            top_camera_callback=overhead_camera,
+            show_left_ui=True,
+            show_right_ui=True,
+        )
+
+        viewer.__enter__()
+        self._viewer = viewer
+
+    def is_running(self) -> bool:
+        """Return whether the simulation remains active."""
+        if self._closed:
+            return False
+
+        if self._viewer is None:
+            return True
+
+        return self._viewer.is_running()
+
+    def render(self) -> None:
+        """Display only the latest accepted simulation pose."""
+        if self._viewer is None:
+            return
+
+        if not self._viewer.is_running():
+            return
+
+        with self._viewer.lock():
+            self._display_data.qpos[:] = self.data.qpos
+            self._display_data.time = self.data.time
+
+            mj.mj_forward(
+                self.model,
+                self._display_data,
+            )
+
+        # Process keyboard events and synchronize graphics.
+        self._viewer.sync()
+
+    def reset(self) -> None:
+        """Reset the engine and refresh the optional viewer."""
+        if self._closed:
+            raise RuntimeError("Simulation is closed.")
+
+        super().reset()
+        self.render()
+
+    def step(self, leader_targets, clutches=(True, True)) -> dict:
+        """Execute one validated control interval."""
+        if self._closed:
+            raise RuntimeError("Simulation is closed.")
+
+        result = super().step(
+            leader_targets,
+            clutches=clutches,
+        )
+
+        # Rejected movements retain the previously accepted pose.
+        self.render()
+
+        return result
+
+    def close(self) -> None:
+        """Close the simulation and release viewer resources."""
+        if self._closed:
+            return
+
+        try:
+            if self._viewer is not None:
+                self._viewer.close()
+        finally:
+            self._viewer = None
+            self._display_data = None
+            self._closed = True
