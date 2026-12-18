@@ -13,7 +13,6 @@ import mujoco as mj
 import mujoco.viewer
 import numpy as np
 
-
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
@@ -26,12 +25,8 @@ spec.loader.exec_module(scene)
 model, data = scene.create_scene()
 
 # Position the arms and their mounting bases at 700 mm.
-left_root = mj.mj_name2id(
-    model, mj.mjtObj.mjOBJ_BODY, "left_link1"
-)
-right_root = mj.mj_name2id(
-    model, mj.mjtObj.mjOBJ_BODY, "right_link1"
-)
+left_root = mj.mj_name2id(model, mj.mjtObj.mjOBJ_BODY, "left_link1")
+right_root = mj.mj_name2id(model, mj.mjtObj.mjOBJ_BODY, "right_link1")
 
 assert left_root >= 0 and right_root >= 0
 assert model.ngeom == 14
@@ -49,9 +44,7 @@ for root, base_geom, target_y in (
 left_ids = scene.get_joint_indices(model, "left_")
 right_ids = scene.get_joint_indices(model, "right_")
 
-ready = np.deg2rad(
-    [84.898, 1.808, -116.764, 24.718, -90.463, -175.743]
-)
+ready = np.deg2rad([84.898, 1.808, -116.764, 24.718, -90.463, -175.743])
 
 data.qpos[:] = model.qpos0
 data.qpos[left_ids] = ready
@@ -92,9 +85,7 @@ with mujoco.viewer.launch_passive(model, data) as viewer:
     while viewer.is_running():
         elapsed = time.monotonic() - start
 
-        angle = np.deg2rad(30.0) * np.sin(
-            2.0 * np.pi * elapsed / 6.0
-        )
+        angle = np.deg2rad(30.0) * np.sin(2.0 * np.pi * elapsed / 6.0)
 
         data.qpos[left_ids[0]] = ready[0] + angle
 

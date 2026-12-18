@@ -20,9 +20,7 @@ import mujoco as mj
 import mujoco.viewer
 import numpy as np
 import yaml
-
 from rb5_model import load_rb5
-
 
 # ============================================================
 # 1. Project configuration
@@ -56,13 +54,13 @@ PLAYBACK_SPEED = 1.0
 # 2. Load the original demonstration
 # ============================================================
 
+
 def load_recording():
 
     if not EPISODE.is_file():
         raise FileNotFoundError(EPISODE)
 
     with np.load(EPISODE, allow_pickle=False) as recording:
-
         trajectory = recording["joints_deg"].copy()
 
         gripper = recording["gripper"].copy()
@@ -70,9 +68,7 @@ def load_recording():
         fps = float(recording["fps"].item())
 
     if trajectory.shape != (1714, 6):
-        raise ValueError(
-            f"Unexpected trajectory shape: {trajectory.shape}"
-        )
+        raise ValueError(f"Unexpected trajectory shape: {trajectory.shape}")
 
     if not np.isfinite(trajectory).all():
         raise ValueError("Invalid joint values.")
@@ -93,6 +89,7 @@ def load_recording():
 # 3. Read Taeuk's configured joint limits
 # ============================================================
 
+
 def load_configured_limits():
 
     if not CONFIG.is_file():
@@ -106,11 +103,7 @@ def load_configured_limits():
         dtype=float,
     )
 
-    if (
-        limits.shape != (6,)
-        or not np.isfinite(limits).all()
-        or np.any(limits <= 0)
-    ):
+    if limits.shape != (6,) or not np.isfinite(limits).all() or np.any(limits <= 0):
         raise ValueError("Invalid configured joint limits.")
 
     return limits
@@ -120,6 +113,7 @@ def load_configured_limits():
 # 4. Validate the recorded trajectory
 # ============================================================
 
+
 def validate_trajectory(model, trajectory, limits):
 
     indices = []
@@ -127,7 +121,6 @@ def validate_trajectory(model, trajectory, limits):
     print("\n===== JOINT VALIDATION =====")
 
     for column, name in enumerate(JOINT_NAMES):
-
         joint_id = mj.mj_name2id(
             model,
             mj.mjtObj.mjOBJ_JOINT,
@@ -137,25 +130,18 @@ def validate_trajectory(model, trajectory, limits):
         if joint_id < 0:
             raise RuntimeError(f"Missing joint: {name}")
 
-        indices.append(
-            int(model.jnt_qposadr[joint_id])
-        )
+        indices.append(int(model.jnt_qposadr[joint_id]))
 
         angles = trajectory[:, column]
 
         # Original MuJoCo model limits, in degrees.
-        lower, upper = np.degrees(
-            model.jnt_range[joint_id]
-        )
+        lower, upper = np.degrees(model.jnt_range[joint_id])
 
         # Taeuk's configured symmetric joint limits.
         configured_limit = limits[column]
 
         if np.any(np.abs(angles) > configured_limit):
-
-            raise ValueError(
-                f"{name} exceeds Taeuk's configured limits."
-            )
+            raise ValueError(f"{name} exceeds Taeuk's configured limits.")
 
         print(
             f"{name:<10} "
@@ -167,13 +153,9 @@ def validate_trajectory(model, trajectory, limits):
 
         # Check the original MJCF limits separately.
         if model.jnt_limited[joint_id]:
-
-            bad = np.flatnonzero(
-                (angles < lower) | (angles > upper)
-            )
+            bad = np.flatnonzero((angles < lower) | (angles > upper))
 
             if len(bad):
-
                 # Only permit the specific discrepancy
                 # previously measured in Episode 65.
                 expected_frames = np.arange(152, 371)
@@ -187,14 +169,9 @@ def validate_trajectory(model, trajectory, limits):
                 )
 
                 if not known_discrepancy:
-                    raise ValueError(
-                        f"Unexpected MJCF limit violation: {name}"
-                    )
+                    raise ValueError(f"Unexpected MJCF limit violation: {name}")
 
-                print(
-                    f"  WARNING: {len(bad)} samples "
-                    "outside original MJCF limits."
-                )
+                print(f"  WARNING: {len(bad)} samples outside original MJCF limits.")
 
                 print(
                     "  Audited wrist3 discrepancy accepted "
@@ -208,19 +185,15 @@ def validate_trajectory(model, trajectory, limits):
 # 5. Configure robot appearance
 # ============================================================
 
+
 def configure_visuals(model):
 
     # Light blue-gray robot body.
-    model.geom_rgba[:, :3] = [
-        0.84, 0.89, 0.94
-    ]
+    model.geom_rgba[:, :3] = [0.84, 0.89, 0.94]
 
     # Teal mechanical sections.
     if model.ngeom >= 7:
-
-        model.geom_rgba[[0, 1, 4, 6], :3] = [
-            0.18, 0.66, 0.74
-        ]
+        model.geom_rgba[[0, 1, 4, 6], :3] = [0.18, 0.66, 0.74]
 
     # Improve scene illumination.
     model.vis.headlight.ambient[:] = 0.65
@@ -231,6 +204,7 @@ def configure_visuals(model):
 # ============================================================
 # 6. Replay the recorded encoder positions
 # ============================================================
+
 
 def main():
 
@@ -275,13 +249,9 @@ def main():
         show_left_ui=True,
         show_right_ui=True,
     ) as viewer:
-
         # Position the camera around the working area.
         with viewer.lock():
-
-            viewer.cam.lookat[:] = [
-                0, -0.24, 0.36
-            ]
+            viewer.cam.lookat[:] = [0, -0.24, 0.36]
 
             viewer.cam.distance = 1.55
             viewer.cam.azimuth = 155
@@ -295,12 +265,10 @@ def main():
         start = time.perf_counter()
 
         for frame, angles in enumerate(q_rad):
-
             if not viewer.is_running():
                 return
 
             with viewer.lock():
-
                 # Direct kinematic visualization.
                 # No physics stepping or motor commands.
                 data.qpos[indices] = angles
@@ -313,7 +281,6 @@ def main():
 
             # Print progress once per recorded second.
             if frame % int(fps) == 0:
-
                 print(
                     f"Frame {frame:4d}/{len(trajectory)} | "
                     f"Time {frame / fps:6.2f}s | "
@@ -321,14 +288,9 @@ def main():
                 )
 
             # Synchronize playback with the recording rate.
-            deadline = (
-                start
-                + (frame + 1) / (fps * PLAYBACK_SPEED)
-            )
+            deadline = start + (frame + 1) / (fps * PLAYBACK_SPEED)
 
-            time.sleep(
-                max(0.0, deadline - time.perf_counter())
-            )
+            time.sleep(max(0.0, deadline - time.perf_counter()))
 
         print("\n===== REPLAY COMPLETE =====")
         print("Frames replayed:", len(trajectory))
@@ -337,7 +299,6 @@ def main():
 
         # Keep the final recorded pose visible.
         while viewer.is_running():
-
             viewer.sync()
 
             time.sleep(0.03)

@@ -3,9 +3,7 @@
 from pathlib import Path
 
 import numpy as np
-
 from rb5_model import load_rb5
-
 
 ROOT = Path(__file__).resolve().parents[1]
 TRAJECTORY_PATH = ROOT / "outputs" / "rb5_trajectory.npy"

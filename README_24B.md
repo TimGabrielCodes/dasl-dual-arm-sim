@@ -1,6 +1,6 @@
 # DASL dual RB5 replay at 1 m
 
-Unzip from the existing dasl-dual-arm-sim project root using unzip -n. Run the following command on Ubuntu.
+Unzip from the existing dasl-arms-sim project root using unzip -n. Run the following command on Ubuntu.
 
     uv run python scripts/24b_simultaneous.py
 

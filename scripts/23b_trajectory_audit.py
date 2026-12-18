@@ -11,9 +11,7 @@ from pathlib import Path
 
 import mujoco as mj
 import numpy as np
-
 from rb5_model import load_rb5
-
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -48,7 +46,6 @@ def main():
     print("\n===== JOINT LIMIT AUDIT =====")
 
     for column, name in enumerate(JOINT_NAMES):
-
         joint_id = mj.mj_name2id(
             model,
             mj.mjtObj.mjOBJ_JOINT,
@@ -60,14 +57,14 @@ def main():
 
         angles = trajectory[:, column]
 
-        lower, upper = np.degrees(
-            model.jnt_range[joint_id]
-        )
+        lower, upper = np.degrees(model.jnt_range[joint_id])
 
         # Identify recorded samples outside model limits.
-        violations = np.flatnonzero(
-            (angles < lower) | (angles > upper)
-        ) if model.jnt_limited[joint_id] else np.array([])
+        violations = (
+            np.flatnonzero((angles < lower) | (angles > upper))
+            if model.jnt_limited[joint_id]
+            else np.array([])
+        )
 
         print(f"\n{name.upper()}")
         print(f"  Model minimum:    {lower:.4f}°")
@@ -83,7 +80,6 @@ def main():
         print(f"  Maximum step:     {steps.max():.4f}°")
 
         if len(violations):
-
             first = int(violations[0])
             last = int(violations[-1])
 
@@ -100,14 +96,9 @@ def main():
     print("\n===== WRIST3 DETAIL =====")
 
     for frame in range(145, min(165, len(trajectory))):
-
         angle = trajectory[frame, 5]
 
-        print(
-            f"Frame {frame:4d} | "
-            f"Time {frame / fps:7.3f} s | "
-            f"Wrist3 {angle:10.4f}°"
-        )
+        print(f"Frame {frame:4d} | Time {frame / fps:7.3f} s | Wrist3 {angle:10.4f}°")
 
     print("\n===== INITIAL JOINTS =====")
     print(trajectory[0].round(4))

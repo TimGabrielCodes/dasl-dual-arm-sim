@@ -15,7 +15,6 @@ import mujoco as mj
 import mujoco.viewer
 import numpy as np
 
-
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
 TAEUK = ROOT.parent / "rb5-lunchbox-packing"
@@ -29,9 +28,7 @@ CLEARANCE_MM = 50.0
 
 
 def load_script(filename, name):
-    spec = importlib.util.spec_from_file_location(
-        name, SCRIPTS / filename
-    )
+    spec = importlib.util.spec_from_file_location(name, SCRIPTS / filename)
     if spec is None or spec.loader is None:
         raise RuntimeError(filename)
 
@@ -47,9 +44,7 @@ def configure_mounting(model):
         ("left_link1", 0, -0.350),
         ("right_link1", 1, 0.350),
     ):
-        root = mj.mj_name2id(
-            model, mj.mjtObj.mjOBJ_BODY, name
-        )
+        root = mj.mj_name2id(model, mj.mjtObj.mjOBJ_BODY, name)
         assert root >= 0
         assert int(model.geom_bodyid[base]) == 0
 
@@ -59,9 +54,7 @@ def configure_mounting(model):
 
 
 def clearance(model, data, script09):
-    contacts, distances = script09.check_collisions(
-        model, data
-    )
+    contacts, distances = script09.check_collisions(model, data)
 
     if not distances:
         raise RuntimeError("No inter-arm geometry pairs")
@@ -70,9 +63,7 @@ def clearance(model, data, script09):
     base_mm = float("inf")
 
     for geom_id in range(model.ngeom):
-        name = model.body(
-            int(model.geom_bodyid[geom_id])
-        ).name
+        name = model.body(int(model.geom_bodyid[geom_id])).name
 
         if name.startswith("left_"):
             base_id = 1
@@ -81,12 +72,10 @@ def clearance(model, data, script09):
         else:
             continue
 
-        distance = float(
-            mj.mj_geomDistance(
-                model, data, base_id, geom_id,
-                10.0, np.zeros(6)
-            )
-        ) * 1000.0
+        distance = (
+            float(mj.mj_geomDistance(model, data, base_id, geom_id, 10.0, np.zeros(6)))
+            * 1000.0
+        )
 
         base_mm = min(base_mm, distance)
 
@@ -94,15 +83,9 @@ def clearance(model, data, script09):
 
 
 def main():
-    script08 = load_script(
-        "08_dual_cartesian_control.py", "dasl08"
-    )
-    script09 = load_script(
-        "09_collision_monitor.py", "dasl09"
-    )
-    script16 = load_script(
-        "16_dual_leader_teleop.py", "dasl16"
-    )
+    script08 = load_script("08_dual_cartesian_control.py", "dasl08")
+    script09 = load_script("09_collision_monitor.py", "dasl09")
+    script16 = load_script("16_dual_leader_teleop.py", "dasl16")
 
     settings = script08.load_config()
     scene = script08.load_scene()
@@ -110,9 +93,7 @@ def main():
     model, data = scene.create_scene()
     configure_mounting(model)
 
-    q0 = np.asarray(
-        settings.ready_pose.joints_deg, dtype=float
-    )
+    q0 = np.asarray(settings.ready_pose.joints_deg, dtype=float)
 
     left = script08.SimulatedArm(
         "LEFT",
@@ -147,9 +128,11 @@ def main():
     glfw.window_hint(glfw.RESIZABLE, glfw.FALSE)
 
     window = glfw.create_window(
-        520, 160,
+        520,
+        160,
         "DASL Keyboard Controller - Focus Here",
-        None, None,
+        None,
+        None,
     )
 
     if window is None:
@@ -170,17 +153,10 @@ def main():
     minimum_base = float("inf")
 
     try:
-        with mujoco.viewer.launch_passive(
-            model, data
-        ) as viewer:
+        with mujoco.viewer.launch_passive(model, data) as viewer:
+            viewer.opt.flags[mj.mjtVisFlag.mjVIS_CONTACTPOINT] = False
 
-            viewer.opt.flags[
-                mj.mjtVisFlag.mjVIS_CONTACTPOINT
-            ] = False
-
-            viewer.opt.flags[
-                mj.mjtVisFlag.mjVIS_CONTACTFORCE
-            ] = False
+            viewer.opt.flags[mj.mjtVisFlag.mjVIS_CONTACTFORCE] = False
 
             viewer.cam.lookat[:] = [0, 0, 0.4]
             viewer.cam.distance = 2.2
@@ -190,23 +166,27 @@ def main():
             script16.add_floor(viewer)
 
             keys_to_check = (
-                glfw.KEY_W, glfw.KEY_S,
-                glfw.KEY_A, glfw.KEY_D,
-                glfw.KEY_UP, glfw.KEY_DOWN,
-                glfw.KEY_LEFT, glfw.KEY_RIGHT,
-                glfw.KEY_1, glfw.KEY_2,
-                glfw.KEY_SPACE, glfw.KEY_ESCAPE,
+                glfw.KEY_W,
+                glfw.KEY_S,
+                glfw.KEY_A,
+                glfw.KEY_D,
+                glfw.KEY_UP,
+                glfw.KEY_DOWN,
+                glfw.KEY_LEFT,
+                glfw.KEY_RIGHT,
+                glfw.KEY_1,
+                glfw.KEY_2,
+                glfw.KEY_SPACE,
+                glfw.KEY_ESCAPE,
             )
 
-            while (
-                viewer.is_running()
-                and not glfw.window_should_close(window)
-            ):
+            while viewer.is_running() and not glfw.window_should_close(window):
                 tick = time.monotonic()
                 glfw.poll_events()
 
                 keys = {
-                    key for key in keys_to_check
+                    key
+                    for key in keys_to_check
                     if glfw.get_key(window, key) == glfw.PRESS
                 }
 
@@ -231,20 +211,22 @@ def main():
                     delta = SPEED_MM_S * DT
 
                     movements = {
-                        "left": np.array([
-                            float(glfw.KEY_D in keys)
-                            - float(glfw.KEY_A in keys),
-                            0.0,
-                            float(glfw.KEY_W in keys)
-                            - float(glfw.KEY_S in keys),
-                        ]),
-                        "right": np.array([
-                            float(glfw.KEY_RIGHT in keys)
-                            - float(glfw.KEY_LEFT in keys),
-                            0.0,
-                            float(glfw.KEY_UP in keys)
-                            - float(glfw.KEY_DOWN in keys),
-                        ]),
+                        "left": np.array(
+                            [
+                                float(glfw.KEY_D in keys) - float(glfw.KEY_A in keys),
+                                0.0,
+                                float(glfw.KEY_W in keys) - float(glfw.KEY_S in keys),
+                            ]
+                        ),
+                        "right": np.array(
+                            [
+                                float(glfw.KEY_RIGHT in keys)
+                                - float(glfw.KEY_LEFT in keys),
+                                0.0,
+                                float(glfw.KEY_UP in keys)
+                                - float(glfw.KEY_DOWN in keys),
+                            ]
+                        ),
                     }
 
                     for side, movement in movements.items():
@@ -253,34 +235,21 @@ def main():
                         if norm > 0:
                             movement = movement / norm
                             leader = leaders[side]
-                            leader.move_to(
-                                leader.position + movement * delta
-                            )
+                            leader.move_to(leader.position + movement * delta)
 
                 # Save accepted state for diagnostic rollback.
-                previous_q = {
-                    side: arm.q.copy()
-                    for side, arm in arms.items()
-                }
+                previous_q = {side: arm.q.copy() for side, arm in arms.items()}
 
                 for side in ("left", "right"):
-                    arms[side].update(
-                        leaders[side].target, settings
-                    )
+                    arms[side].update(leaders[side].target, settings)
                     arms[side].write_to_mujoco(data)
 
-                contacts, arm_mm, base_mm = clearance(
-                    model, data, script09
-                )
+                contacts, arm_mm, base_mm = clearance(model, data, script09)
 
                 minimum_arm = min(minimum_arm, arm_mm)
                 minimum_base = min(minimum_base, base_mm)
 
-                if (
-                    contacts
-                    or arm_mm < CLEARANCE_MM
-                    or base_mm < CLEARANCE_MM
-                ):
+                if contacts or arm_mm < CLEARANCE_MM or base_mm < CLEARANCE_MM:
                     # Restore joint positions for display,
                     # then terminate the simulation.
                     for side, arm in arms.items():
@@ -297,9 +266,7 @@ def main():
 
                 viewer.sync()
 
-                remaining = DT - (
-                    time.monotonic() - tick
-                )
+                remaining = DT - (time.monotonic() - tick)
                 if remaining > 0:
                     time.sleep(remaining)
 

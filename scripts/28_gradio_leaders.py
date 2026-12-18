@@ -15,16 +15,15 @@ Simulation only.
 No physical robot connections or hardware commands.
 """
 
+import time
 from collections import deque
 from importlib import import_module
 from queue import SimpleQueue
-import time
 
 import gradio as gr
 import mujoco as mj
 import mujoco.viewer
 import numpy as np
-
 
 # 1. REUSE OUR EXISTING ROBOTICS IMPLEMENTATION
 

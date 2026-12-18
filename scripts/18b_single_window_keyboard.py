@@ -17,7 +17,6 @@ import mujoco as mj
 import mujoco.viewer
 import numpy as np
 
-
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
 sys.path.insert(0, str(SCRIPTS))
@@ -28,9 +27,7 @@ CLEARANCE_MM = 50.0
 
 
 def load_script(filename, name):
-    spec = importlib.util.spec_from_file_location(
-        name, SCRIPTS / filename
-    )
+    spec = importlib.util.spec_from_file_location(name, SCRIPTS / filename)
     if spec is None or spec.loader is None:
         raise RuntimeError(filename)
 
@@ -46,9 +43,7 @@ def configure_mounting(model):
         ("left_link1", 0, -0.350),
         ("right_link1", 1, 0.350),
     ):
-        root = mj.mj_name2id(
-            model, mj.mjtObj.mjOBJ_BODY, name
-        )
+        root = mj.mj_name2id(model, mj.mjtObj.mjOBJ_BODY, name)
         assert root >= 0
 
         shift = y - float(model.body_pos[root, 1])
@@ -57,9 +52,7 @@ def configure_mounting(model):
 
 
 def measure_clearance(model, data, script09):
-    contacts, distances = script09.check_collisions(
-        model, data
-    )
+    contacts, distances = script09.check_collisions(model, data)
 
     if not distances:
         raise RuntimeError("No inter-arm geometry pairs")
@@ -68,9 +61,7 @@ def measure_clearance(model, data, script09):
     base_mm = float("inf")
 
     for geom_id in range(model.ngeom):
-        body_name = model.body(
-            int(model.geom_bodyid[geom_id])
-        ).name
+        body_name = model.body(int(model.geom_bodyid[geom_id])).name
 
         if body_name.startswith("left_"):
             opposite_base = 1
@@ -79,16 +70,19 @@ def measure_clearance(model, data, script09):
         else:
             continue
 
-        distance = float(
-            mj.mj_geomDistance(
-                model,
-                data,
-                opposite_base,
-                geom_id,
-                10.0,
-                np.zeros(6),
+        distance = (
+            float(
+                mj.mj_geomDistance(
+                    model,
+                    data,
+                    opposite_base,
+                    geom_id,
+                    10.0,
+                    np.zeros(6),
+                )
             )
-        ) * 1000.0
+            * 1000.0
+        )
 
         base_mm = min(base_mm, distance)
 
@@ -96,15 +90,9 @@ def measure_clearance(model, data, script09):
 
 
 def main():
-    script08 = load_script(
-        "08_dual_cartesian_control.py", "dasl08"
-    )
-    script09 = load_script(
-        "09_collision_monitor.py", "dasl09"
-    )
-    script16 = load_script(
-        "16_dual_leader_teleop.py", "dasl16"
-    )
+    script08 = load_script("08_dual_cartesian_control.py", "dasl08")
+    script09 = load_script("09_collision_monitor.py", "dasl09")
+    script16 = load_script("16_dual_leader_teleop.py", "dasl16")
 
     settings = script08.load_config()
     scene = script08.load_scene()
@@ -112,9 +100,7 @@ def main():
     model, data = scene.create_scene()
     configure_mounting(model)
 
-    q0 = np.asarray(
-        settings.ready_pose.joints_deg, dtype=float
-    )
+    q0 = np.asarray(settings.ready_pose.joints_deg, dtype=float)
 
     arms = {
         "left": script08.SimulatedArm(
@@ -131,10 +117,7 @@ def main():
         ),
     }
 
-    leaders = {
-        side: script16.Leader(settings, arm.start)
-        for side, arm in arms.items()
-    }
+    leaders = {side: script16.Leader(settings, arm.start) for side, arm in arms.items()}
 
     data.qpos[:] = model.qpos0
 
@@ -180,14 +163,9 @@ def main():
         data,
         key_callback=on_key,
     ) as viewer:
+        viewer.opt.flags[mj.mjtVisFlag.mjVIS_CONTACTPOINT] = False
 
-        viewer.opt.flags[
-            mj.mjtVisFlag.mjVIS_CONTACTPOINT
-        ] = False
-
-        viewer.opt.flags[
-            mj.mjtVisFlag.mjVIS_CONTACTFORCE
-        ] = False
+        viewer.opt.flags[mj.mjtVisFlag.mjVIS_CONTACTFORCE] = False
 
         viewer.cam.lookat[:] = [0, 0, 0.4]
         viewer.cam.distance = 2.2
@@ -219,34 +197,25 @@ def main():
 
                         print(
                             side.upper(),
-                            "clutch=", leader.engaged,
-                            "target=", np.round(
-                                leader.target, 2
-                            ),
-                            "actual=", np.round(
-                                actual, 2
-                            ),
+                            "clutch=",
+                            leader.engaged,
+                            "target=",
+                            np.round(leader.target, 2),
+                            "actual=",
+                            np.round(actual, 2),
                         )
 
-                    print(
-                        "Minimum arm clearance:",
-                        round(minimum_arm, 3), "mm"
-                    )
+                    print("Minimum arm clearance:", round(minimum_arm, 3), "mm")
 
                 elif key in commands:
                     side, direction = commands[key]
                     leader = leaders[side]
 
                     if not leader.engaged:
-                        print(
-                            side.upper(),
-                            "clutch OFF: movement ignored"
-                        )
+                        print(side.upper(), "clutch OFF: movement ignored")
                         continue
 
-                    leader.move_to(
-                        leader.position + direction * STEP_MM
-                    )
+                    leader.move_to(leader.position + direction * STEP_MM)
 
                     print(
                         side.upper(),
@@ -260,47 +229,24 @@ def main():
                 continue
 
             # Save a known accepted display pose.
-            previous_q = {
-                side: arm.q.copy()
-                for side, arm in arms.items()
-            }
+            previous_q = {side: arm.q.copy() for side, arm in arms.items()}
 
             try:
                 for side, arm in arms.items():
-                    arm.update(
-                        leaders[side].target, settings
-                    )
+                    arm.update(leaders[side].target, settings)
                     arm.write_to_mujoco(data)
 
-                contacts, arm_mm, base_mm = (
-                    measure_clearance(
-                        model, data, script09
-                    )
-                )
+                contacts, arm_mm, base_mm = measure_clearance(model, data, script09)
 
-                minimum_arm = min(
-                    minimum_arm, arm_mm
-                )
-                minimum_base = min(
-                    minimum_base, base_mm
-                )
+                minimum_arm = min(minimum_arm, arm_mm)
+                minimum_base = min(minimum_base, base_mm)
 
-                if (
-                    contacts
-                    or arm_mm < CLEARANCE_MM
-                    or base_mm < CLEARANCE_MM
-                ):
+                if contacts or arm_mm < CLEARANCE_MM or base_mm < CLEARANCE_MM:
                     stopped = True
 
                     print("\nSAFETY STOP")
-                    print(
-                        "Arm clearance:",
-                        round(arm_mm, 3), "mm"
-                    )
-                    print(
-                        "Opposite-base clearance:",
-                        round(base_mm, 3), "mm"
-                    )
+                    print("Arm clearance:", round(arm_mm, 3), "mm")
+                    print("Opposite-base clearance:", round(base_mm, 3), "mm")
 
                     # Restore accepted displayed joint positions.
                     # We stop permanently rather than trying to
@@ -323,21 +269,13 @@ def main():
 
             viewer.sync()
 
-            remaining = DT - (
-                time.monotonic() - tick
-            )
+            remaining = DT - (time.monotonic() - tick)
             if remaining > 0:
                 time.sleep(remaining)
 
     print("\n===== SESSION ENDED =====")
-    print(
-        "Minimum arm clearance:",
-        round(minimum_arm, 3), "mm"
-    )
-    print(
-        "Minimum opposite-base clearance:",
-        round(minimum_base, 3), "mm"
-    )
+    print("Minimum arm clearance:", round(minimum_arm, 3), "mm")
+    print("Minimum opposite-base clearance:", round(minimum_base, 3), "mm")
     print("Hardware commands: NONE")
 
 

@@ -17,12 +17,11 @@ No hardware connections or robot commands.
 """
 
 import sys
+import xml.etree.ElementTree as ET
 from io import BytesIO
 from pathlib import Path
-import xml.etree.ElementTree as ET
 
 import numpy as np
-
 
 # ============================================================
 # 1. Locate Taeuk's existing repository
@@ -35,23 +34,21 @@ REPO = ROOT.parent / "rb5-lunchbox-packing"
 URDF = REPO / "assets/leader_arm/model.urdf"
 
 if not URDF.is_file():
-    raise FileNotFoundError(
-        f"Leader arm URDF not found: {URDF}"
-    )
+    raise FileNotFoundError(f"Leader arm URDF not found: {URDF}")
 
 sys.path.insert(0, str(REPO))
 
 
 # Reuse Taeuk's original implementations.
-from teleop.leader import Clutch, JOINT_NAMES, LeaderModel
 from teleop.kinematics import RB5Model
+from teleop.leader import JOINT_NAMES, Clutch, LeaderModel
 from teleop.mapping import Mapper
 from teleop.settings import load_settings
-
 
 # ============================================================
 # 2. Load independent leader-arm kinematic models
 # ============================================================
+
 
 def wrist_model(side):
     """Load the appropriate RB-Y1 wrist kinematic chain.
@@ -72,10 +69,7 @@ def wrist_model(side):
         raise ValueError(f"Unknown arm: {side}")
 
     # Read all joints from the original leader URDF.
-    joints = {
-        joint.get("name"): joint
-        for joint in ET.parse(URDF).findall("joint")
-    }
+    joints = {joint.get("name"): joint for joint in ET.parse(URDF).findall("joint")}
 
     # Create a temporary XML tree for the left arm.
     tree = ET.Element("robot")
@@ -83,7 +77,6 @@ def wrist_model(side):
     # Right arm uses joints J0 through J6.
     # Left arm uses joints J7 through J13.
     for number, key in enumerate(JOINT_NAMES, start=7):
-
         suffix = key.split("_", 1)[1].removesuffix("_R")
 
         left_name = f"J{number}_{suffix}_L"
@@ -96,14 +89,13 @@ def wrist_model(side):
 
         tree.append(joint)
 
-    return LeaderModel(
-        BytesIO(ET.tostring(tree))
-    )
+    return LeaderModel(BytesIO(ET.tostring(tree)))
 
 
 # ============================================================
 # 3. Simulate RB-Y1 handle electronics
 # ============================================================
+
 
 def handle(pressed, trigger):
     """Encode a virtual handle reading.
@@ -123,19 +115,15 @@ def handle(pressed, trigger):
     """
 
     if not isinstance(trigger, int) or not 0 <= trigger <= 65535:
-        raise ValueError(
-            "Expected an unsigned 16-bit trigger reading."
-        )
+        raise ValueError("Expected an unsigned 16-bit trigger reading.")
 
-    return (
-        (trigger << 16)
-        | (int(bool(pressed)) << 8)
-    )
+    return (trigger << 16) | (int(bool(pressed)) << 8)
 
 
 # ============================================================
 # 4. Independent virtual leader hand
 # ============================================================
+
 
 class VirtualHand:
     """Convert virtual leader readings into RB5 targets."""
@@ -189,9 +177,7 @@ class VirtualHand:
 
         # Validate the simulated encoder readings.
         if q.shape != (7,) or not np.isfinite(q).all():
-            raise ValueError(
-                "Expected seven finite joint angles."
-            )
+            raise ValueError("Expected seven finite joint angles.")
 
         # Compute the leader wrist position using
         # Taeuk's original forward kinematics.
@@ -216,7 +202,6 @@ class VirtualHand:
         # This prevents target jumps after repositioning
         # the released leader arm.
         if event == "engaged":
-
             self.mapper.target = self.target.copy()
 
             self.mapper.yaw = self.yaw
@@ -226,7 +211,6 @@ class VirtualHand:
         # Only update the Cartesian target when engaged
         # and a valid pressed-button reading is available.
         if self.clutch.engaged and button == 1:
-
             self.target, self.yaw = self.mapper.desired(
                 wrist,
                 angle,
@@ -240,6 +224,7 @@ class VirtualHand:
 # 5. Offline dual-leader validation
 # ============================================================
 
+
 def main():
 
     print("\n===== DASL SCRIPT 21 =====")
@@ -250,16 +235,12 @@ def main():
     print("==========================\n")
 
     # Load Taeuk's existing simulation settings.
-    settings, _ = load_settings(
-        REPO / "configs/sim.yaml"
-    )
+    settings, _ = load_settings(REPO / "configs/sim.yaml")
 
     # Use the same flange reference as Script 08.
     robot = RB5Model(np.zeros(3))
 
-    start, _ = robot.tcp(
-        settings.ready_pose.joints_deg
-    )
+    start, _ = robot.tcp(settings.ready_pose.joints_deg)
 
     # Create two independent virtual leader hands.
     left = VirtualHand("left", settings, start)
@@ -460,7 +441,6 @@ def main():
     # Taeuk's default clutch releases after three
     # consecutive failed handle readings.
     for _ in range(3):
-
         np.testing.assert_allclose(
             left.update(q[0], None),
             resumed,

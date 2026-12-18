@@ -14,7 +14,6 @@ import mujoco as mj
 import mujoco.viewer
 import numpy as np
 
-
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
 TAEUK = ROOT.parent / "rb5-lunchbox-packing"
@@ -24,16 +23,13 @@ sys.path.insert(0, str(TAEUK))
 
 from teleop.mapping import Mapper
 
-
 FRAMES = 240
 DT = 0.02
 CLEARANCE_MM = 50.0
 
 
 def load_script(filename, name):
-    spec = importlib.util.spec_from_file_location(
-        name, SCRIPTS / filename
-    )
+    spec = importlib.util.spec_from_file_location(name, SCRIPTS / filename)
     if spec is None or spec.loader is None:
         raise RuntimeError(f"Cannot import {filename}")
     module = importlib.util.module_from_spec(spec)
@@ -58,9 +54,7 @@ def add_floor(viewer):
             x = (ix - n / 2 + 0.5) * tile
             y = (iy - n / 2 + 0.5) * tile
             color = np.array(
-                [0.75, 0.79, 0.84, 1]
-                if (ix + iy) % 2 == 0
-                else [0.43, 0.49, 0.56, 1],
+                [0.75, 0.79, 0.84, 1] if (ix + iy) % 2 == 0 else [0.43, 0.49, 0.56, 1],
                 dtype=np.float32,
             )
             mj.mjv_initGeom(
@@ -92,20 +86,14 @@ class Leader:
     def move_to(self, position):
         self.position = np.asarray(position, dtype=float)
         if self.engaged:
-            target, yaw = self.mapper.desired(
-                self.position, self.j6
-            )
+            target, yaw = self.mapper.desired(self.position, self.j6)
             self.target = np.asarray(target, dtype=float)
             self.yaw = float(yaw)
 
 
 def main():
-    script08 = load_script(
-        "08_dual_cartesian_control.py", "dasl_script08"
-    )
-    script09 = load_script(
-        "09_collision_monitor.py", "dasl_script09"
-    )
+    script08 = load_script("08_dual_cartesian_control.py", "dasl_script08")
+    script09 = load_script("09_collision_monitor.py", "dasl_script09")
 
     settings = script08.load_config()
     scene = script08.load_scene()
@@ -113,12 +101,8 @@ def main():
 
     assert model.ngeom == 14
 
-    left_root = mj.mj_name2id(
-        model, mj.mjtObj.mjOBJ_BODY, "left_link1"
-    )
-    right_root = mj.mj_name2id(
-        model, mj.mjtObj.mjOBJ_BODY, "right_link1"
-    )
+    left_root = mj.mj_name2id(model, mj.mjtObj.mjOBJ_BODY, "left_link1")
+    right_root = mj.mj_name2id(model, mj.mjtObj.mjOBJ_BODY, "right_link1")
 
     for root, base, y in (
         (left_root, 0, -0.350),
@@ -131,16 +115,10 @@ def main():
     left_ids = scene.get_joint_indices(model, "left_")
     right_ids = scene.get_joint_indices(model, "right_")
 
-    q0 = np.asarray(
-        settings.ready_pose.joints_deg, dtype=float
-    )
+    q0 = np.asarray(settings.ready_pose.joints_deg, dtype=float)
 
-    left_arm = script08.SimulatedArm(
-        "LEFT", left_ids, q0, settings
-    )
-    right_arm = script08.SimulatedArm(
-        "RIGHT", right_ids, q0, settings
-    )
+    left_arm = script08.SimulatedArm("LEFT", left_ids, q0, settings)
+    right_arm = script08.SimulatedArm("RIGHT", right_ids, q0, settings)
 
     left_leader = Leader(settings, left_arm.start)
     right_leader = Leader(settings, right_arm.start)
@@ -159,12 +137,8 @@ def main():
     print("==========================\n")
 
     with mujoco.viewer.launch_passive(model, data) as viewer:
-        viewer.opt.flags[
-            mj.mjtVisFlag.mjVIS_CONTACTPOINT
-        ] = False
-        viewer.opt.flags[
-            mj.mjtVisFlag.mjVIS_CONTACTFORCE
-        ] = False
+        viewer.opt.flags[mj.mjtVisFlag.mjVIS_CONTACTPOINT] = False
+        viewer.opt.flags[mj.mjtVisFlag.mjVIS_CONTACTFORCE] = False
 
         viewer.cam.lookat[:] = [0, 0, 0.4]
         viewer.cam.distance = 2.2
@@ -204,15 +178,11 @@ def main():
                 else (
                     50.0
                     if frame < 145
-                    else 50.0 + 10.0 * min(
-                        (frame - 145) / 50.0, 1.0
-                    )
+                    else 50.0 + 10.0 * min((frame - 145) / 50.0, 1.0)
                 )
             )
 
-            right_z = 20.0 * min(
-                max(frame - 50, 0) / 80.0, 1.0
-            )
+            right_z = 20.0 * min(max(frame - 50, 0) / 80.0, 1.0)
 
             left_leader.move_to([0, 0, left_z])
             right_leader.move_to([0, 0, right_z])
@@ -223,9 +193,7 @@ def main():
             left_arm.write_to_mujoco(data)
             right_arm.write_to_mujoco(data)
 
-            contacts, distances = script09.check_collisions(
-                model, data
-            )
+            contacts, distances = script09.check_collisions(model, data)
 
             if not distances:
                 raise RuntimeError("No inter-arm geometry pairs")
@@ -236,9 +204,7 @@ def main():
             opposite_base = float("inf")
 
             for geom_id in range(model.ngeom):
-                name = model.body(
-                    int(model.geom_bodyid[geom_id])
-                ).name
+                name = model.body(int(model.geom_bodyid[geom_id])).name
 
                 if name.startswith("left_"):
                     base_id = 1
@@ -247,21 +213,19 @@ def main():
                 else:
                     continue
 
-                distance = float(
-                    mj.mj_geomDistance(
-                        model, data, base_id, geom_id,
-                        10.0, np.zeros(6)
+                distance = (
+                    float(
+                        mj.mj_geomDistance(
+                            model, data, base_id, geom_id, 10.0, np.zeros(6)
+                        )
                     )
-                ) * 1000.0
+                    * 1000.0
+                )
                 opposite_base = min(opposite_base, distance)
 
             minimum_base = min(minimum_base, opposite_base)
 
-            if (
-                contacts
-                or arm_clearance < CLEARANCE_MM
-                or opposite_base < CLEARANCE_MM
-            ):
+            if contacts or arm_clearance < CLEARANCE_MM or opposite_base < CLEARANCE_MM:
                 raise RuntimeError(
                     f"COLLISION STOP at frame {frame}: "
                     f"arm={arm_clearance:.3f} mm, "
@@ -287,10 +251,7 @@ def main():
 
         for arm in (left_arm, right_arm):
             final, _ = arm.robot.tcp(arm.q)
-            print(
-                f"{arm.name} displacement (mm):",
-                np.round(final - arm.start, 3)
-            )
+            print(f"{arm.name} displacement (mm):", np.round(final - arm.start, 3))
 
         print("Offline dual-leader teleoperation: PASSED")
         print("Hardware commands: NONE")

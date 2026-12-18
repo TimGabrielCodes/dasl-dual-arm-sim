@@ -21,12 +21,8 @@ spec.loader.exec_module(scene)
 model, data = scene.create_scene()
 
 # Experimental 700 mm mounting separation.
-left_root = mj.mj_name2id(
-    model, mj.mjtObj.mjOBJ_BODY, "left_link1"
-)
-right_root = mj.mj_name2id(
-    model, mj.mjtObj.mjOBJ_BODY, "right_link1"
-)
+left_root = mj.mj_name2id(model, mj.mjtObj.mjOBJ_BODY, "left_link1")
+right_root = mj.mj_name2id(model, mj.mjtObj.mjOBJ_BODY, "right_link1")
 
 # Move each robot and its world-mounted base together.
 # Preserve the original 1.6 mm base-to-arm Y offset.
@@ -41,10 +37,16 @@ model.geom_pos[0, 1] += left_shift
 model.geom_pos[1, 1] += right_shift
 
 # Taeuk's ready pose.
-ready = np.deg2rad([
-    84.898, 1.808, -116.764,
-    24.718, -90.463, -175.743,
-])
+ready = np.deg2rad(
+    [
+        84.898,
+        1.808,
+        -116.764,
+        24.718,
+        -90.463,
+        -175.743,
+    ]
+)
 
 left_ids = scene.get_joint_indices(model, "left_")
 right_ids = scene.get_joint_indices(model, "right_")

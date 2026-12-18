@@ -11,20 +11,17 @@ from types import SimpleNamespace
 import numpy as np
 import yaml
 
-
 ROOT = Path(__file__).resolve().parents[1]
 TAEUK = ROOT.parent / "rb5-lunchbox-packing"
 sys.path.insert(0, str(TAEUK))
 
-from teleop.mapping import Mapper
 from teleop.kinematics import RB5Model
+from teleop.mapping import Mapper
 
 
 def namespace(value):
     if isinstance(value, dict):
-        return SimpleNamespace(
-            **{key: namespace(item) for key, item in value.items()}
-        )
+        return SimpleNamespace(**{key: namespace(item) for key, item in value.items()})
     if isinstance(value, list):
         return [namespace(item) for item in value]
     return value
@@ -55,9 +52,7 @@ class VirtualLeader:
         self.position += np.asarray(displacement, dtype=float)
 
         if self.engaged:
-            desired, yaw = self.mapper.desired(
-                self.position, self.j6
-            )
+            desired, yaw = self.mapper.desired(self.position, self.j6)
             self.target = np.asarray(desired, dtype=float).copy()
             self.yaw = float(yaw)
 
@@ -76,9 +71,7 @@ def main():
         settings = namespace(yaml.safe_load(file))
 
     robot = RB5Model(np.zeros(3))
-    ready = np.asarray(
-        settings.ready_pose.joints_deg, dtype=float
-    )
+    ready = np.asarray(settings.ready_pose.joints_deg, dtype=float)
 
     tcp0, _ = robot.tcp(ready)
     tcp0 = np.asarray(tcp0, dtype=float)
@@ -103,9 +96,7 @@ def main():
     left.report()
     right.report()
 
-    np.testing.assert_allclose(
-        right.target, tcp0, atol=1e-6
-    )
+    np.testing.assert_allclose(right.target, tcp0, atol=1e-6)
 
     print("\n4. Release left clutch")
     left.clutch(False)
@@ -113,18 +104,14 @@ def main():
 
     left.move([0, 0, 30])
 
-    np.testing.assert_allclose(
-        left.target, held, atol=1e-6
-    )
+    np.testing.assert_allclose(left.target, held, atol=1e-6)
     left.report()
 
     print("\n5. Move right leader upward 15 mm")
     right.move([0, 0, 15])
     right.report()
 
-    np.testing.assert_allclose(
-        left.target, held, atol=1e-6
-    )
+    np.testing.assert_allclose(left.target, held, atol=1e-6)
 
     print("\n6. Re-engage left clutch")
     left.clutch(True)
@@ -132,9 +119,7 @@ def main():
     # No jump should occur on re-engagement.
     left.move([0, 0, 0])
 
-    np.testing.assert_allclose(
-        left.target, held, atol=1e-6
-    )
+    np.testing.assert_allclose(left.target, held, atol=1e-6)
 
     print("\n7. Move left leader upward another 10 mm")
     left.move([0, 0, 10])
@@ -142,14 +127,8 @@ def main():
     right.report()
 
     print("\n===== RESULTS =====")
-    print(
-        "Left target displacement (mm):",
-        np.round(left.target - tcp0, 3)
-    )
-    print(
-        "Right target displacement (mm):",
-        np.round(right.target - tcp0, 3)
-    )
+    print("Left target displacement (mm):", np.round(left.target - tcp0, 3))
+    print("Right target displacement (mm):", np.round(right.target - tcp0, 3))
     print("Independent clutch tests: PASSED")
     print("Hardware commands: NONE")
     print("===================\n")

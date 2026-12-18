@@ -10,7 +10,6 @@ from pathlib import Path
 import mujoco as mj
 import numpy as np
 
-
 ROOT = Path(__file__).resolve().parents[1]
 TAEUK = ROOT.parent / "rb5-lunchbox-packing"
 
@@ -21,13 +20,10 @@ sys.path.insert(0, str(TAEUK))
 
 from teleop.kinematics import RB5Model  # noqa: E402
 
-
 # Reuse our validated dual-arm MuJoCo scene.
 scene_file = ROOT / "scripts" / "03_dual_arm_replay.py"
 
-spec = importlib.util.spec_from_file_location(
-    "dasl_scene03", scene_file
-)
+spec = importlib.util.spec_from_file_location("dasl_scene03", scene_file)
 scene03 = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(scene03)
 
@@ -103,9 +99,7 @@ def main():
 
                 angle = np.degrees(np.arccos(cosine))
 
-                candidates.append(
-                    (error, kind, name, delta, angle)
-                )
+                candidates.append((error, kind, name, delta, angle))
 
         print(f"\nPose: {label}")
         print("Joints (degrees):", np.round(q_deg, 3))
@@ -124,9 +118,7 @@ def main():
             )
 
         if not candidates:
-            raise RuntimeError(
-                "No left-arm frames found in MuJoCo model."
-            )
+            raise RuntimeError("No left-arm frames found in MuJoCo model.")
 
     print("\nDiagnostic complete.")
     print("No calibration or inverse kinematics performed.")

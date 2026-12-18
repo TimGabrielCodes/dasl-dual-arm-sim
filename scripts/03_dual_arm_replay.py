@@ -18,9 +18,7 @@ from pathlib import Path
 import mujoco as mj
 import mujoco.viewer
 import numpy as np
-
 from rb5_model import MODEL_PATH
-
 
 ROOT = Path(__file__).resolve().parents[1]
 

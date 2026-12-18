@@ -18,21 +18,19 @@ All calculations are performed offline.
 No commands are sent to physical hardware.
 """
 
-import csv
-from pathlib import Path
-
 import argparse
+import csv
 from importlib import import_module
+from pathlib import Path
 
 # Reuse our existing follower control implementation.
 original = import_module("25_four_arms")
-from queue import SimpleQueue
 import time
 import xml.etree.ElementTree as ET
+from queue import SimpleQueue
 
 import mujoco as mj
 import numpy as np
-
 from rb5_model import MODEL_PATH
 
 v = import_module("21_virtual_leader")

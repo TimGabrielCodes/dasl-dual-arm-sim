@@ -15,16 +15,15 @@ Simulation only.
 No physical robot connections or hardware commands.
 """
 
+import time
 from collections import deque
 from importlib import import_module
 from queue import SimpleQueue
-import time
 
 import gradio as gr
 import mujoco as mj
 import mujoco.viewer
 import numpy as np
-
 
 # 1. REUSE OUR EXISTING ROBOTICS IMPLEMENTATION
 
@@ -76,7 +75,6 @@ status = "Starting MuJoCo..."
 
 
 from threading import Event
-
 
 # Start with markers visible.
 show_markers = Event()
@@ -176,7 +174,6 @@ def panel():
             inputs=markers,
             queue=False,
         )
-
 
         fields = switches + sliders
 
@@ -305,14 +302,10 @@ def main():
     # ========================================================
 
     # Identify the original MuJoCo endpoint sites.
-    tips = [
-        m.site(side + "_tip").id
-        for side in scene.SIDES
-    ]
+    tips = [m.site(side + "_tip").id for side in scene.SIDES]
 
     # Preserve their original opacity.
     alpha = m.site_rgba[tips, 3].copy()
-
 
     app = panel()
 
@@ -512,13 +505,10 @@ def main():
                 # of the robot controller.
 
                 with viewer.lock():
-
                     visible = show_markers.is_set()
 
                     # Show or hide the original flange sites.
-                    m.site_rgba[tips, 3] = (
-                        alpha if visible else 0.0
-                    )
+                    m.site_rgba[tips, 3] = alpha if visible else 0.0
 
                     overlay = viewer.user_scn
 
@@ -526,7 +516,6 @@ def main():
                     overlay.ngeom = 0
 
                     if trail:
-
                         scene.annotate(
                             overlay,
                             np.array(trail),
@@ -534,11 +523,9 @@ def main():
                         )
 
                         if not visible:
-
                             # Keep the four robot labels while
                             # hiding spheres and motion trails.
                             overlay.ngeom = 4
-
 
                 viewer.sync()
 

@@ -12,14 +12,11 @@ from types import SimpleNamespace as NS
 
 import numpy as np
 
-
 ROOT = Path(__file__).resolve().parents[1]
 TAEUK_REPO = ROOT.parent / "rb5-lunchbox-packing"
 
 if not (TAEUK_REPO / "teleop" / "mapping.py").is_file():
-    raise FileNotFoundError(
-        f"Taeuk's mapping.py not found in {TAEUK_REPO}"
-    )
+    raise FileNotFoundError(f"Taeuk's mapping.py not found in {TAEUK_REPO}")
 
 # Import Taeuk's actual implementation.
 sys.path.insert(0, str(TAEUK_REPO))

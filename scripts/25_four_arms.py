@@ -6,14 +6,13 @@ are illustrative. No serial, network, robot, or gripper drivers.
 """
 
 import argparse
-from importlib import import_module
-from queue import SimpleQueue
 import time
 import xml.etree.ElementTree as ET
+from importlib import import_module
+from queue import SimpleQueue
 
 import mujoco as mj
 import numpy as np
-
 from rb5_model import MODEL_PATH
 
 v = import_module("21_virtual_leader")

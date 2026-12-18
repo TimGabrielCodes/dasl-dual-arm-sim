@@ -2,6 +2,7 @@
 Source: https://huggingface.co/datasets/sunuk000/rb5-lunchbox-packing
 CC BY 4.0. Extract measured states and commands without camera streams.
 """
+
 import argparse
 import json
 import time
@@ -21,10 +22,14 @@ def load_episode(root, episode):
     fps = float(info["fps"])
     if not np.isfinite(fps) or fps <= 0:
         raise ValueError("Invalid recording rate")
-    table = ds.dataset(str(root / "data"), format="parquet").to_table(
-        columns=["frame_index", "observation.state", "action"],
-        filter=ds.field("episode_index") == episode,
-    ).sort_by([("frame_index", "ascending")])
+    table = (
+        ds.dataset(str(root / "data"), format="parquet")
+        .to_table(
+            columns=["frame_index", "observation.state", "action"],
+            filter=ds.field("episode_index") == episode,
+        )
+        .sort_by([("frame_index", "ascending")])
+    )
     frames = np.asarray(table["frame_index"].to_pylist())
     state = np.asarray(table["observation.state"].to_pylist(), dtype=float)
     action = np.asarray(table["action"].to_pylist(), dtype=float)
@@ -68,7 +73,7 @@ def replay(state, fps):
         model, data, show_left_ui=True, show_right_ui=True
     ) as viewer:
         with viewer.lock():
-            viewer.cam.lookat[:] = [0, -.24, .36]
+            viewer.cam.lookat[:] = [0, -0.24, 0.36]
             viewer.cam.distance = 1.55
             viewer.cam.azimuth = 155
             viewer.cam.elevation = -18
@@ -87,7 +92,7 @@ def replay(state, fps):
         print("Replay complete. Close the viewer to exit.")
         while viewer.is_running():
             viewer.sync()
-            time.sleep(.03)
+            time.sleep(0.03)
 
 
 def main():
@@ -99,14 +104,31 @@ def main():
     root = args.root
     if root is None:
         from huggingface_hub import snapshot_download
+
         # Only fetch metadata and tabular data. Avoid the three video streams.
-        root = Path(snapshot_download(repo_id=REPO, repo_type="dataset",
-                    allow_patterns=["meta/info.json", "data/*.parquet", "data/**/*.parquet"]))
+        root = Path(
+            snapshot_download(
+                repo_id=REPO,
+                repo_type="dataset",
+                allow_patterns=[
+                    "meta/info.json",
+                    "data/*.parquet",
+                    "data/**/*.parquet",
+                ],
+            )
+        )
     state, action, fps = load_episode(root, args.episode)
     OUT.mkdir(exist_ok=True)
     output = OUT / f"taeuk_episode_{args.episode:03d}.npz"
-    np.savez_compressed(output, joints_deg=state[:, :6], gripper=state[:, 6],
-                        action=action, fps=fps, episode=args.episode, source=str(root))
+    np.savez_compressed(
+        output,
+        joints_deg=state[:, :6],
+        gripper=state[:, 6],
+        action=action,
+        fps=fps,
+        episode=args.episode,
+        source=str(root),
+    )
     print(f"Episode {args.episode} | {len(state)} frames | {fps:g} Hz")
     print("Joint travel ranges (deg)", np.ptp(state[:, :6], axis=0).round(2))
     print("Gripper range", state[:, 6].min(), state[:, 6].max())

@@ -5,7 +5,6 @@ from pathlib import Path
 import mujoco as mj
 import numpy as np
 
-
 DEV = Path(__file__).resolve().parents[2]
 
 MODEL_PATH = (

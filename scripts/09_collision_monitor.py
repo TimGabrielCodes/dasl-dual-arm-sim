@@ -11,7 +11,6 @@ from pathlib import Path
 import mujoco as mj
 import numpy as np
 
-
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
@@ -63,23 +62,15 @@ def check_collisions(model, data):
     # Query exact collision-geom distances using MuJoCo.
     distances = []
 
-    left_geoms = [
-        i for i in range(model.ngeom)
-        if side(model, i) == "left"
-    ]
+    left_geoms = [i for i in range(model.ngeom) if side(model, i) == "left"]
 
-    right_geoms = [
-        i for i in range(model.ngeom)
-        if side(model, i) == "right"
-    ]
+    right_geoms = [i for i in range(model.ngeom) if side(model, i) == "right"]
 
     for a in left_geoms:
         for b in right_geoms:
             fromto = np.zeros(6)
 
-            distance = mj.mj_geomDistance(
-                model, data, a, b, 10.0, fromto
-            )
+            distance = mj.mj_geomDistance(model, data, a, b, 10.0, fromto)
 
             distances.append(
                 (
@@ -100,9 +91,7 @@ def main():
     left_ids = scene.get_joint_indices(model, "left_")
     right_ids = scene.get_joint_indices(model, "right_")
 
-    q = np.deg2rad(
-        [84.898, 1.808, -116.764, 24.718, -90.463, -175.743]
-    )
+    q = np.deg2rad([84.898, 1.808, -116.764, 24.718, -90.463, -175.743])
 
     data.qpos[:] = model.qpos0
     data.qpos[left_ids] = q
@@ -115,10 +104,7 @@ def main():
     print("Inter-arm contacts:", len(contacts))
 
     for name_a, name_b, distance in contacts:
-        print(
-            f"CONTACT {name_a} / {name_b}: "
-            f"{distance * 1000:.3f} mm"
-        )
+        print(f"CONTACT {name_a} / {name_b}: {distance * 1000:.3f} mm")
 
     if distances:
         nearest = distances[0]
@@ -130,9 +116,7 @@ def main():
         print("\nFive closest pairs:")
 
         for distance, a, b in distances[:5]:
-            print(
-                f"{a} / {b}: {distance * 1000:.3f} mm"
-            )
+            print(f"{a} / {b}: {distance * 1000:.3f} mm")
 
     print("\nNegative distance means penetration.")
     print("Zero distance means touching.")

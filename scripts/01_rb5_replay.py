@@ -1,13 +1,12 @@
 """DASL RB5 kinematic replay using Taeuk's teleoperation code."""
 
-from pathlib import Path
 import sys
 import time
+from pathlib import Path
 
 import mujoco as mj
 import mujoco.viewer
 import numpy as np
-
 
 DEV = Path(__file__).resolve().parents[2]
 REPO = DEV / "rb5-lunchbox-packing"
@@ -15,10 +14,9 @@ REPO = DEV / "rb5-lunchbox-packing"
 sys.path.insert(0, str(REPO))
 sys.path.insert(0, str(REPO / "tests"))
 
-from test_loop import ARM, OFFSET, run
+from teleop.kinematics import D6, RB5Model
 from teleop.settings import load_settings
-from teleop.kinematics import RB5Model, D6
-
+from test_loop import ARM, OFFSET, run
 
 # Load Taeuk's existing simulation settings.
 settings, _ = load_settings(REPO / "configs/sim.yaml")

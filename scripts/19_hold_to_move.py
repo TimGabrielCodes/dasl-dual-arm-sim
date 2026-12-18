@@ -16,21 +16,18 @@ import mujoco as mj
 import mujoco.viewer
 import numpy as np
 
-
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
 DT = 0.02
-SPEED = 20.0               # Virtual leader mm/s
-MAX_OFFSET = 60.0          # Per-axis leader limit, mm
-MIN_CLEARANCE = 50.0       # Sampled clearance, mm
+SPEED = 20.0  # Virtual leader mm/s
+MAX_OFFSET = 60.0  # Per-axis leader limit, mm
+MIN_CLEARANCE = 50.0  # Sampled clearance, mm
 
 
 def load_script(filename, name):
-    spec = importlib.util.spec_from_file_location(
-        name, SCRIPTS / filename
-    )
+    spec = importlib.util.spec_from_file_location(name, SCRIPTS / filename)
     if spec is None or spec.loader is None:
         raise RuntimeError(filename)
     module = importlib.util.module_from_spec(spec)
@@ -53,17 +50,13 @@ class X11Keyboard:
 
         self.x.XCloseDisplay.argtypes = [C.c_void_p]
 
-        self.x.XQueryKeymap.argtypes = [
-            C.c_void_p, C.c_void_p
-        ]
+        self.x.XQueryKeymap.argtypes = [C.c_void_p, C.c_void_p]
         self.x.XQueryKeymap.restype = C.c_int
 
         self.x.XStringToKeysym.argtypes = [C.c_char_p]
         self.x.XStringToKeysym.restype = C.c_ulong
 
-        self.x.XKeysymToKeycode.argtypes = [
-            C.c_void_p, C.c_ulong
-        ]
+        self.x.XKeysymToKeycode.argtypes = [C.c_void_p, C.c_ulong]
         self.x.XKeysymToKeycode.restype = C.c_uint
 
         self.x.XGetInputFocus.argtypes = [
@@ -86,29 +79,27 @@ class X11Keyboard:
         self.display = self.x.XOpenDisplay(None)
         if not self.display:
             raise RuntimeError(
-                "Cannot connect to X11. "
-                "Run MuJoCo through an X11 session."
+                "Cannot connect to X11. Run MuJoCo through an X11 session."
             )
 
         names = {
-            "w": "w", "a": "a", "s": "s", "d": "d",
-            "up": "Up", "down": "Down",
-            "left": "Left", "right": "Right",
+            "w": "w",
+            "a": "a",
+            "s": "s",
+            "d": "d",
+            "up": "Up",
+            "down": "Down",
+            "left": "Left",
+            "right": "Right",
             "space": "space",
         }
 
         self.codes = {}
         for name, symbol in names.items():
-            keysym = self.x.XStringToKeysym(
-                symbol.encode()
-            )
-            code = self.x.XKeysymToKeycode(
-                self.display, keysym
-            )
+            keysym = self.x.XStringToKeysym(symbol.encode())
+            code = self.x.XKeysymToKeycode(self.display, keysym)
             if code == 0:
-                raise RuntimeError(
-                    f"Cannot map key: {symbol}"
-                )
+                raise RuntimeError(f"Cannot map key: {symbol}")
             self.codes[name] = code
 
     def read(self):
@@ -131,9 +122,7 @@ class X11Keyboard:
                 C.byref(title_ptr),
             )
             if result and title_ptr.value:
-                title = C.string_at(
-                    title_ptr.value
-                ).decode("utf-8", errors="replace")
+                title = C.string_at(title_ptr.value).decode("utf-8", errors="replace")
 
         if title_ptr.value:
             self.x.XFree(title_ptr)
@@ -172,23 +161,17 @@ def configure_mounts(model):
         ("left_link1", 0, -0.350),
         ("right_link1", 1, 0.350),
     ):
-        root = mj.mj_name2id(
-            model, mj.mjtObj.mjOBJ_BODY, name
-        )
+        root = mj.mj_name2id(model, mj.mjtObj.mjOBJ_BODY, name)
         assert root >= 0
 
-        shift = (
-            target_y - float(model.body_pos[root, 1])
-        )
+        shift = target_y - float(model.body_pos[root, 1])
 
         model.body_pos[root, 1] += shift
         model.geom_pos[base_id, 1] += shift
 
 
 def clearance(model, data, monitor):
-    contacts, distances = monitor.check_collisions(
-        model, data
-    )
+    contacts, distances = monitor.check_collisions(model, data)
 
     if not distances:
         raise RuntimeError("No inter-arm geometry pairs")
@@ -197,9 +180,7 @@ def clearance(model, data, monitor):
     base_mm = float("inf")
 
     for geom_id in range(model.ngeom):
-        body = model.body(
-            int(model.geom_bodyid[geom_id])
-        ).name
+        body = model.body(int(model.geom_bodyid[geom_id])).name
 
         if body.startswith("left_"):
             base_id = 1
@@ -208,12 +189,10 @@ def clearance(model, data, monitor):
         else:
             continue
 
-        distance = float(
-            mj.mj_geomDistance(
-                model, data, base_id,
-                geom_id, 10.0, np.zeros(6)
-            )
-        ) * 1000.0
+        distance = (
+            float(mj.mj_geomDistance(model, data, base_id, geom_id, 10.0, np.zeros(6)))
+            * 1000.0
+        )
 
         base_mm = min(base_mm, distance)
 
@@ -221,15 +200,9 @@ def clearance(model, data, monitor):
 
 
 def main():
-    script08 = load_script(
-        "08_dual_cartesian_control.py", "dasl08"
-    )
-    script09 = load_script(
-        "09_collision_monitor.py", "dasl09"
-    )
-    script16 = load_script(
-        "16_dual_leader_teleop.py", "dasl16"
-    )
+    script08 = load_script("08_dual_cartesian_control.py", "dasl08")
+    script09 = load_script("09_collision_monitor.py", "dasl09")
+    script16 = load_script("16_dual_leader_teleop.py", "dasl16")
 
     settings = script08.load_config()
     scene = script08.load_scene()
@@ -237,27 +210,18 @@ def main():
 
     configure_mounts(model)
 
-    q0 = np.asarray(
-        settings.ready_pose.joints_deg, dtype=float
-    )
+    q0 = np.asarray(settings.ready_pose.joints_deg, dtype=float)
 
     arms = {
         "left": script08.SimulatedArm(
-            "LEFT",
-            scene.get_joint_indices(model, "left_"),
-            q0, settings
+            "LEFT", scene.get_joint_indices(model, "left_"), q0, settings
         ),
         "right": script08.SimulatedArm(
-            "RIGHT",
-            scene.get_joint_indices(model, "right_"),
-            q0, settings
+            "RIGHT", scene.get_joint_indices(model, "right_"), q0, settings
         ),
     }
 
-    leaders = {
-        side: script16.Leader(settings, arm.start)
-        for side, arm in arms.items()
-    }
+    leaders = {side: script16.Leader(settings, arm.start) for side, arm in arms.items()}
 
     for leader in leaders.values():
         leader.clutch(True)
@@ -287,16 +251,9 @@ def main():
     stopped = False
 
     try:
-        with mujoco.viewer.launch_passive(
-            model, data
-        ) as viewer:
-
-            viewer.opt.flags[
-                mj.mjtVisFlag.mjVIS_CONTACTPOINT
-            ] = False
-            viewer.opt.flags[
-                mj.mjtVisFlag.mjVIS_CONTACTFORCE
-            ] = False
+        with mujoco.viewer.launch_passive(model, data) as viewer:
+            viewer.opt.flags[mj.mjtVisFlag.mjVIS_CONTACTPOINT] = False
+            viewer.opt.flags[mj.mjtVisFlag.mjVIS_CONTACTFORCE] = False
 
             viewer.cam.lookat[:] = [0, 0, 0.4]
             viewer.cam.distance = 2.2
@@ -307,9 +264,7 @@ def main():
 
             while viewer.is_running():
                 tick = time.monotonic()
-                elapsed = min(
-                    max(tick - last_time, 0.0), DT
-                )
+                elapsed = min(max(tick - last_time, 0.0), DT)
                 last_time = tick
 
                 keys, focus_title = keyboard.read()
@@ -319,7 +274,8 @@ def main():
                     print(
                         "Keyboard:",
                         "ACTIVE" if focused else "PAUSED",
-                        "| Focus:", repr(focus_title),
+                        "| Focus:",
+                        repr(focus_title),
                     )
                     last_focus = focused
 
@@ -330,18 +286,20 @@ def main():
 
                 if focused and "space" not in keys:
                     motions = {
-                        "left": np.array([
-                            int("d" in keys) - int("a" in keys),
-                            0.0,
-                            int("w" in keys) - int("s" in keys),
-                        ]),
-                        "right": np.array([
-                            int("right" in keys)
-                            - int("left" in keys),
-                            0.0,
-                            int("up" in keys)
-                            - int("down" in keys),
-                        ]),
+                        "left": np.array(
+                            [
+                                int("d" in keys) - int("a" in keys),
+                                0.0,
+                                int("w" in keys) - int("s" in keys),
+                            ]
+                        ),
+                        "right": np.array(
+                            [
+                                int("right" in keys) - int("left" in keys),
+                                0.0,
+                                int("up" in keys) - int("down" in keys),
+                            ]
+                        ),
                     }
 
                     for side, direction in motions.items():
@@ -353,10 +311,7 @@ def main():
                         direction /= magnitude
                         leader = leaders[side]
 
-                        candidate = (
-                            leader.position
-                            + direction * SPEED * elapsed
-                        )
+                        candidate = leader.position + direction * SPEED * elapsed
 
                         candidate = np.clip(
                             candidate,
@@ -367,45 +322,24 @@ def main():
                         leader.move_to(candidate)
 
                 # Keep a known accepted display pose.
-                previous_q = {
-                    side: arm.q.copy()
-                    for side, arm in arms.items()
-                }
+                previous_q = {side: arm.q.copy() for side, arm in arms.items()}
 
                 try:
                     for side, arm in arms.items():
-                        arm.update(
-                            leaders[side].target, settings
-                        )
+                        arm.update(leaders[side].target, settings)
                         arm.write_to_mujoco(data)
 
-                    contacts, arm_mm, base_mm = clearance(
-                        model, data, script09
-                    )
+                    contacts, arm_mm, base_mm = clearance(model, data, script09)
 
-                    minimum_arm = min(
-                        minimum_arm, arm_mm
-                    )
-                    minimum_base = min(
-                        minimum_base, base_mm
-                    )
+                    minimum_arm = min(minimum_arm, arm_mm)
+                    minimum_base = min(minimum_base, base_mm)
 
-                    if (
-                        contacts
-                        or arm_mm < MIN_CLEARANCE
-                        or base_mm < MIN_CLEARANCE
-                    ):
+                    if contacts or arm_mm < MIN_CLEARANCE or base_mm < MIN_CLEARANCE:
                         stopped = True
 
                         print("\nSAFETY STOP")
-                        print(
-                            "Arm clearance:",
-                            round(arm_mm, 3), "mm"
-                        )
-                        print(
-                            "Opposite-base clearance:",
-                            round(base_mm, 3), "mm"
-                        )
+                        print("Arm clearance:", round(arm_mm, 3), "mm")
+                        print("Opposite-base clearance:", round(base_mm, 3), "mm")
 
                         for side, arm in arms.items():
                             arm.q = previous_q[side]
@@ -415,9 +349,7 @@ def main():
 
                 except Exception as exc:
                     stopped = True
-                    print(
-                        "CONTROLLER STOP:", repr(exc)
-                    )
+                    print("CONTROLLER STOP:", repr(exc))
 
                     for side, arm in arms.items():
                         arm.q = previous_q[side]
@@ -427,9 +359,7 @@ def main():
 
                 viewer.sync()
 
-                remaining = DT - (
-                    time.monotonic() - tick
-                )
+                remaining = DT - (time.monotonic() - tick)
                 if remaining > 0:
                     time.sleep(remaining)
 
@@ -437,14 +367,8 @@ def main():
         keyboard.close()
 
     print("\n===== SESSION ENDED =====")
-    print(
-        "Minimum arm clearance:",
-        round(minimum_arm, 3), "mm"
-    )
-    print(
-        "Minimum opposite-base clearance:",
-        round(minimum_base, 3), "mm"
-    )
+    print("Minimum arm clearance:", round(minimum_arm, 3), "mm")
+    print("Minimum opposite-base clearance:", round(minimum_base, 3), "mm")
     print("Hardware commands: NONE")
 
 

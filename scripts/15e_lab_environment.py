@@ -28,12 +28,8 @@ model, data = scene.create_scene()
 assert model.ngeom == 14
 
 # Align both arms and mounting bases at 700 mm separation.
-left_root = mj.mj_name2id(
-    model, mj.mjtObj.mjOBJ_BODY, "left_link1"
-)
-right_root = mj.mj_name2id(
-    model, mj.mjtObj.mjOBJ_BODY, "right_link1"
-)
+left_root = mj.mj_name2id(model, mj.mjtObj.mjOBJ_BODY, "left_link1")
+right_root = mj.mj_name2id(model, mj.mjtObj.mjOBJ_BODY, "right_link1")
 
 for root, base_geom, y in (
     (left_root, 0, -0.350),
@@ -46,9 +42,7 @@ for root, base_geom, y in (
 left_ids = scene.get_joint_indices(model, "left_")
 right_ids = scene.get_joint_indices(model, "right_")
 
-ready = np.deg2rad(
-    [84.898, 1.808, -116.764, 24.718, -90.463, -175.743]
-)
+ready = np.deg2rad([84.898, 1.808, -116.764, 24.718, -90.463, -175.743])
 
 data.qpos[:] = model.qpos0
 data.qpos[left_ids] = ready
@@ -76,9 +70,7 @@ with mujoco.viewer.launch_passive(model, data) as viewer:
 
     while viewer.is_running():
         elapsed = time.monotonic() - start
-        angle = np.deg2rad(30) * np.sin(
-            2 * np.pi * elapsed / 6.0
-        )
+        angle = np.deg2rad(30) * np.sin(2 * np.pi * elapsed / 6.0)
 
         data.qpos[left_ids[0]] = ready[0] + angle
         mj.mj_forward(model, data)

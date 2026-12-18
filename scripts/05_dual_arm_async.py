@@ -17,7 +17,6 @@ import mujoco as mj
 import mujoco.viewer
 import numpy as np
 
-
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT_03 = Path(__file__).with_name("03_dual_arm_replay.py")
 

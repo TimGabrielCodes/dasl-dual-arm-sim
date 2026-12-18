@@ -12,7 +12,6 @@ from pathlib import Path
 import mujoco as mj
 import numpy as np
 
-
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
 sys.path.insert(0, str(SCRIPTS))
@@ -36,12 +35,8 @@ def load_script(filename, name):
 def configure_mounting(model):
     """Move each arm and its mounting base to 700 mm spacing."""
 
-    left_root = mj.mj_name2id(
-        model, mj.mjtObj.mjOBJ_BODY, "left_link1"
-    )
-    right_root = mj.mj_name2id(
-        model, mj.mjtObj.mjOBJ_BODY, "right_link1"
-    )
+    left_root = mj.mj_name2id(model, mj.mjtObj.mjOBJ_BODY, "left_link1")
+    right_root = mj.mj_name2id(model, mj.mjtObj.mjOBJ_BODY, "right_link1")
 
     assert left_root >= 0 and right_root >= 0
     assert model.ngeom == 14
@@ -65,9 +60,7 @@ def configure_mounting(model):
 def geom_distance_mm(model, data, a, b):
     """Return signed distance between two MuJoCo geoms in mm."""
 
-    distance = mj.mj_geomDistance(
-        model, data, a, b, 10.0, np.zeros(6)
-    )
+    distance = mj.mj_geomDistance(model, data, a, b, 10.0, np.zeros(6))
     return float(distance) * 1000.0
 
 
@@ -83,34 +76,22 @@ def check_bases(model, data):
 
         if name.startswith("left_"):
             opposite.append(
-                (geom_distance_mm(model, data, 1, geom_id),
-                 "right_base", name)
+                (geom_distance_mm(model, data, 1, geom_id), "right_base", name)
             )
-            own.append(
-                (geom_distance_mm(model, data, 0, geom_id),
-                 "left_base", name)
-            )
+            own.append((geom_distance_mm(model, data, 0, geom_id), "left_base", name))
 
         elif name.startswith("right_"):
             opposite.append(
-                (geom_distance_mm(model, data, 0, geom_id),
-                 "left_base", name)
+                (geom_distance_mm(model, data, 0, geom_id), "left_base", name)
             )
-            own.append(
-                (geom_distance_mm(model, data, 1, geom_id),
-                 "right_base", name)
-            )
+            own.append((geom_distance_mm(model, data, 1, geom_id), "right_base", name))
 
     return min(opposite), min(own)
 
 
 def main():
-    script08 = load_script(
-        "08_dual_cartesian_control.py", "dasl_script08"
-    )
-    script09 = load_script(
-        "09_collision_monitor.py", "dasl_script09"
-    )
+    script08 = load_script("08_dual_cartesian_control.py", "dasl_script08")
+    script09 = load_script("09_collision_monitor.py", "dasl_script09")
 
     settings = script08.load_config()
     scene = script08.load_scene()
@@ -121,16 +102,10 @@ def main():
     left_ids = scene.get_joint_indices(model, "left_")
     right_ids = scene.get_joint_indices(model, "right_")
 
-    q0 = np.asarray(
-        settings.ready_pose.joints_deg, dtype=float
-    )
+    q0 = np.asarray(settings.ready_pose.joints_deg, dtype=float)
 
-    left = script08.SimulatedArm(
-        "LEFT", left_ids, q0, settings
-    )
-    right = script08.SimulatedArm(
-        "RIGHT", right_ids, q0, settings
-    )
+    left = script08.SimulatedArm("LEFT", left_ids, q0, settings)
+    right = script08.SimulatedArm("RIGHT", right_ids, q0, settings)
 
     data.qpos[:] = model.qpos0
     left.write_to_mujoco(data)
@@ -151,16 +126,10 @@ def main():
 
     for frame in range(FRAMES):
         left_height = 20.0 * min(frame / 60.0, 1.0)
-        right_height = 15.0 * min(
-            max(frame - 70, 0) / 60.0, 1.0
-        )
+        right_height = 15.0 * min(max(frame - 70, 0) / 60.0, 1.0)
 
-        left_desired = left.start + np.array(
-            [0.0, 0.0, left_height]
-        )
-        right_desired = right.start + np.array(
-            [0.0, 0.0, right_height]
-        )
+        left_desired = left.start + np.array([0.0, 0.0, left_height])
+        right_desired = right.start + np.array([0.0, 0.0, right_height])
 
         left.update(left_desired, settings)
         right.update(right_desired, settings)
@@ -168,9 +137,7 @@ def main():
         left.write_to_mujoco(data)
         right.write_to_mujoco(data)
 
-        contacts, distances = script09.check_collisions(
-            model, data
-        )
+        contacts, distances = script09.check_collisions(model, data)
 
         if not distances:
             raise RuntimeError("No inter-arm geoms found.")
@@ -191,11 +158,7 @@ def main():
         if own[0] < minimum_own[0]:
             minimum_own = own
 
-        if (
-            contacts
-            or arm_clearance < CLEARANCE_MM
-            or opposite[0] < CLEARANCE_MM
-        ):
+        if contacts or arm_clearance < CLEARANCE_MM or opposite[0] < CLEARANCE_MM:
             raise RuntimeError(
                 f"COLLISION STOP at frame {frame}: "
                 f"arm={arm_clearance:.3f} mm, "
@@ -231,10 +194,7 @@ def main():
 
     for arm in (left, right):
         final, _ = arm.robot.tcp(arm.q)
-        print(
-            f"{arm.name} displacement (mm):",
-            np.round(final - arm.start, 3)
-        )
+        print(f"{arm.name} displacement (mm):", np.round(final - arm.start, 3))
 
     print("\nTrajectory clearance check: PASSED")
     print("Hardware commands: NONE")

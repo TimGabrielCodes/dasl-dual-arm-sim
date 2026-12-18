@@ -18,7 +18,6 @@ import mujoco as mj
 import mujoco.viewer
 import numpy as np
 
-
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
 sys.path.insert(0, str(SCRIPTS))
@@ -33,9 +32,7 @@ LIMIT_Z = 40.0
 
 
 def load_script(filename, name):
-    spec = importlib.util.spec_from_file_location(
-        name, SCRIPTS / filename
-    )
+    spec = importlib.util.spec_from_file_location(name, SCRIPTS / filename)
     if spec is None or spec.loader is None:
         raise RuntimeError(filename)
 
@@ -51,9 +48,7 @@ def configure_mounts(model):
         ("left_link1", 0, -0.350),
         ("right_link1", 1, 0.350),
     ):
-        root = mj.mj_name2id(
-            model, mj.mjtObj.mjOBJ_BODY, name
-        )
+        root = mj.mj_name2id(model, mj.mjtObj.mjOBJ_BODY, name)
         assert root >= 0
 
         shift = y - float(model.body_pos[root, 1])
@@ -62,9 +57,7 @@ def configure_mounts(model):
 
 
 def clearance(model, data, monitor):
-    contacts, distances = monitor.check_collisions(
-        model, data
-    )
+    contacts, distances = monitor.check_collisions(model, data)
 
     if not distances:
         raise RuntimeError("No inter-arm geometry pairs")
@@ -73,9 +66,7 @@ def clearance(model, data, monitor):
     base_mm = float("inf")
 
     for geom_id in range(model.ngeom):
-        body = model.body(
-            int(model.geom_bodyid[geom_id])
-        ).name
+        body = model.body(int(model.geom_bodyid[geom_id])).name
 
         if body.startswith("left_"):
             base_id = 1
@@ -84,16 +75,19 @@ def clearance(model, data, monitor):
         else:
             continue
 
-        distance = float(
-            mj.mj_geomDistance(
-                model,
-                data,
-                base_id,
-                geom_id,
-                10.0,
-                np.zeros(6),
+        distance = (
+            float(
+                mj.mj_geomDistance(
+                    model,
+                    data,
+                    base_id,
+                    geom_id,
+                    10.0,
+                    np.zeros(6),
+                )
             )
-        ) * 1000.0
+            * 1000.0
+        )
 
         base_mm = min(base_mm, distance)
 
@@ -129,28 +123,38 @@ class Dashboard:
         if not np.all(np.isfinite(values)):
             return "Rejected: non-finite target"
 
-        limits = np.array([
-            LIMIT_XY, LIMIT_XY, LIMIT_Z,
-            LIMIT_XY, LIMIT_XY, LIMIT_Z,
-        ])
+        limits = np.array(
+            [
+                LIMIT_XY,
+                LIMIT_XY,
+                LIMIT_Z,
+                LIMIT_XY,
+                LIMIT_XY,
+                LIMIT_Z,
+            ]
+        )
 
         if np.any(np.abs(values) > limits):
             return "Rejected: target exceeds limits"
 
-        self.commands.put((
-            "targets",
-            values[:3].copy(),
-            values[3:].copy(),
-        ))
+        self.commands.put(
+            (
+                "targets",
+                values[:3].copy(),
+                values[3:].copy(),
+            )
+        )
 
         return "Targets submitted to simulation"
 
     def reset(self):
-        self.commands.put((
-            "targets",
-            np.zeros(3),
-            np.zeros(3),
-        ))
+        self.commands.put(
+            (
+                "targets",
+                np.zeros(3),
+                np.zeros(3),
+            )
+        )
         return (0.0,) * 6 + ("Reset requested",)
 
     def status(self):
@@ -169,9 +173,7 @@ class Dashboard:
 
 
 def build_ui(dashboard):
-    with gr.Blocks(
-        title="DASL Dual-RB5 Control"
-    ) as demo:
+    with gr.Blocks(title="DASL Dual-RB5 Control") as demo:
         gr.Markdown(
             "# DASL Dual-RB5 Control\n"
             "Offline MuJoCo simulation · "
@@ -183,43 +185,29 @@ def build_ui(dashboard):
             with gr.Column():
                 gr.Markdown("### Left RB5")
                 lx = gr.Slider(
-                    -LIMIT_XY, LIMIT_XY,
-                    value=0, step=1,
-                    label="Leader X offset (mm)"
+                    -LIMIT_XY, LIMIT_XY, value=0, step=1, label="Leader X offset (mm)"
                 )
                 ly = gr.Slider(
-                    -LIMIT_XY, LIMIT_XY,
-                    value=0, step=1,
-                    label="Leader Y offset (mm)"
+                    -LIMIT_XY, LIMIT_XY, value=0, step=1, label="Leader Y offset (mm)"
                 )
                 lz = gr.Slider(
-                    -LIMIT_Z, LIMIT_Z,
-                    value=0, step=1,
-                    label="Leader Z offset (mm)"
+                    -LIMIT_Z, LIMIT_Z, value=0, step=1, label="Leader Z offset (mm)"
                 )
 
             with gr.Column():
                 gr.Markdown("### Right RB5")
                 rx = gr.Slider(
-                    -LIMIT_XY, LIMIT_XY,
-                    value=0, step=1,
-                    label="Leader X offset (mm)"
+                    -LIMIT_XY, LIMIT_XY, value=0, step=1, label="Leader X offset (mm)"
                 )
                 ry = gr.Slider(
-                    -LIMIT_XY, LIMIT_XY,
-                    value=0, step=1,
-                    label="Leader Y offset (mm)"
+                    -LIMIT_XY, LIMIT_XY, value=0, step=1, label="Leader Y offset (mm)"
                 )
                 rz = gr.Slider(
-                    -LIMIT_Z, LIMIT_Z,
-                    value=0, step=1,
-                    label="Leader Z offset (mm)"
+                    -LIMIT_Z, LIMIT_Z, value=0, step=1, label="Leader Z offset (mm)"
                 )
 
         with gr.Row():
-            apply_button = gr.Button(
-                "Apply Targets", variant="primary"
-            )
+            apply_button = gr.Button("Apply Targets", variant="primary")
             reset_button = gr.Button("Reset Targets")
             refresh_button = gr.Button("Refresh Status")
 
@@ -227,9 +215,7 @@ def build_ui(dashboard):
             label="Command result",
             interactive=False,
         )
-        status = gr.Markdown(
-            dashboard.status()
-        )
+        status = gr.Markdown(dashboard.status())
 
         sliders = [lx, ly, lz, rx, ry, rz]
 
@@ -258,15 +244,9 @@ def build_ui(dashboard):
 
 
 def main():
-    script08 = load_script(
-        "08_dual_cartesian_control.py", "dasl08"
-    )
-    script09 = load_script(
-        "09_collision_monitor.py", "dasl09"
-    )
-    script16 = load_script(
-        "16_dual_leader_teleop.py", "dasl16"
-    )
+    script08 = load_script("08_dual_cartesian_control.py", "dasl08")
+    script09 = load_script("09_collision_monitor.py", "dasl09")
+    script16 = load_script("16_dual_leader_teleop.py", "dasl16")
 
     settings = script08.load_config()
     scene = script08.load_scene()
@@ -283,19 +263,18 @@ def main():
         "left": script08.SimulatedArm(
             "LEFT",
             scene.get_joint_indices(model, "left_"),
-            q0, settings,
+            q0,
+            settings,
         ),
         "right": script08.SimulatedArm(
             "RIGHT",
             scene.get_joint_indices(model, "right_"),
-            q0, settings,
+            q0,
+            settings,
         ),
     }
 
-    leaders = {
-        side: script16.Leader(settings, arm.start)
-        for side, arm in arms.items()
-    }
+    leaders = {side: script16.Leader(settings, arm.start) for side, arm in arms.items()}
 
     for leader in leaders.values():
         leader.clutch(True)
@@ -329,17 +308,10 @@ def main():
     stopped = False
 
     try:
-        with mujoco.viewer.launch_passive(
-            model, data
-        ) as viewer:
+        with mujoco.viewer.launch_passive(model, data) as viewer:
+            viewer.opt.flags[mj.mjtVisFlag.mjVIS_CONTACTPOINT] = False
 
-            viewer.opt.flags[
-                mj.mjtVisFlag.mjVIS_CONTACTPOINT
-            ] = False
-
-            viewer.opt.flags[
-                mj.mjtVisFlag.mjVIS_CONTACTFORCE
-            ] = False
+            viewer.opt.flags[mj.mjtVisFlag.mjVIS_CONTACTFORCE] = False
 
             viewer.cam.lookat[:] = [0, 0, 0.4]
             viewer.cam.distance = 2.2
@@ -367,10 +339,7 @@ def main():
                     leaders["right"].move_to(command[2])
 
                 if not stopped:
-                    previous_q = {
-                        side: arm.q.copy()
-                        for side, arm in arms.items()
-                    }
+                    previous_q = {side: arm.q.copy() for side, arm in arms.items()}
 
                     try:
                         for side, arm in arms.items():
@@ -380,9 +349,7 @@ def main():
                             )
                             arm.write_to_mujoco(data)
 
-                        contacts, arm_mm, base_mm = clearance(
-                            model, data, script09
-                        )
+                        contacts, arm_mm, base_mm = clearance(model, data, script09)
 
                         if (
                             contacts
@@ -399,20 +366,14 @@ def main():
 
                         for side, arm in arms.items():
                             tcp, _ = arm.robot.tcp(arm.q)
-                            positions[side] = (
-                                tcp - arm.start
-                            ).round(3).tolist()
+                            positions[side] = (tcp - arm.start).round(3).tolist()
 
                         dashboard.update(
                             status="Running",
                             left=positions["left"],
                             right=positions["right"],
-                            arm_clearance=round(
-                                arm_mm, 3
-                            ),
-                            base_clearance=round(
-                                base_mm, 3
-                            ),
+                            arm_clearance=round(arm_mm, 3),
+                            base_clearance=round(base_mm, 3),
                         )
 
                     except Exception as exc:
@@ -427,16 +388,12 @@ def main():
 
                         mj.mj_forward(model, data)
 
-                        dashboard.update(
-                            status=f"STOPPED: {exc}"
-                        )
+                        dashboard.update(status=f"STOPPED: {exc}")
                         print("SIMULATION STOP:", exc)
 
                 viewer.sync()
 
-                remaining = DT - (
-                    time.monotonic() - tick
-                )
+                remaining = DT - (time.monotonic() - tick)
                 if remaining > 0:
                     time.sleep(remaining)
 

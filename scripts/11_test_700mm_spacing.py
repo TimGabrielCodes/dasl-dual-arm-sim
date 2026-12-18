@@ -33,12 +33,8 @@ model, data = scene.create_scene()
 # The RB5 root body already includes a local Z offset.
 # Preserve that offset while moving the arms along Y.
 
-left_root = mj.mj_name2id(
-    model, mj.mjtObj.mjOBJ_BODY, "left_link1"
-)
-right_root = mj.mj_name2id(
-    model, mj.mjtObj.mjOBJ_BODY, "right_link1"
-)
+left_root = mj.mj_name2id(model, mj.mjtObj.mjOBJ_BODY, "left_link1")
+right_root = mj.mj_name2id(model, mj.mjtObj.mjOBJ_BODY, "right_link1")
 
 assert left_root >= 0 and right_root >= 0
 
@@ -49,9 +45,7 @@ model.body_pos[left_root, 1] = -0.350
 model.body_pos[right_root, 1] = +0.350
 
 # Start with Taeuk's validated ready pose.
-ready_deg = np.array(
-    [84.898, 1.808, -116.764, 24.718, -90.463, -175.743]
-)
+ready_deg = np.array([84.898, 1.808, -116.764, 24.718, -90.463, -175.743])
 ready_rad = np.deg2rad(ready_deg)
 
 left_ids = scene.get_joint_indices(model, "left_")
@@ -73,10 +67,10 @@ print("\nExperimental root positions:")
 print("Left:", model.body_pos[left_root])
 print("Right:", model.body_pos[right_root])
 
-print("\nCenter separation (mm):", abs(
-    model.body_pos[right_root, 1]
-    - model.body_pos[left_root, 1]
-) * 1000)
+print(
+    "\nCenter separation (mm):",
+    abs(model.body_pos[right_root, 1] - model.body_pos[left_root, 1]) * 1000,
+)
 
 print("Inter-arm contacts:", len(contacts))
 

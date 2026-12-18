@@ -15,7 +15,6 @@ import time
 
 import mujoco as mj
 import mujoco.viewer
-
 from rb5_model import MODEL_PATH
 
 

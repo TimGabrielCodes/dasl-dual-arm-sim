@@ -2,7 +2,6 @@
 
 import mujoco as mj
 import numpy as np
-
 from rb5_model import load_rb5
 
 

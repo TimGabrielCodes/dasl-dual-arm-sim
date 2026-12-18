@@ -4,15 +4,15 @@ Taeuk Sun, RB5 lunchbox packing, CC BY 4.0
 https://huggingface.co/datasets/sunuk000/rb5-lunchbox-packing
 Encoder replay only. No network, robot controller or physics stepping.
 """
+
 import argparse
 import csv
-from pathlib import Path
 import time
+from pathlib import Path
 
 import mujoco as mj
 import numpy as np
 import yaml
-
 from rb5_model import MODEL_PATH
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -50,15 +50,15 @@ def scene(mm, axis):
             raise ValueError("Expected one fixed mounting geom per RB5")
         child.worldbody.geoms[0].name = "mount"
         # Keep the original orientation. Only translate the mounting points.
-        pos = [0., 0., 0.]
+        pos = [0.0, 0.0, 0.0]
         pos["xy".index(axis)] = sign * mm / 2000
         frame = spec.worldbody.add_frame(pos=pos)
         spec.attach(child, prefix=side + "_", suffix="", frame=frame)
     model = spec.compile()
     if (model.njnt, model.nq, model.ngeom) != (12, 12, 15):
         raise ValueError("Unexpected scene structure")
-    model.vis.headlight.ambient[:] = .46
-    model.vis.headlight.diffuse[:] = .55
+    model.vis.headlight.ambient[:] = 0.46
+    model.vis.headlight.diffuse[:] = 0.55
     parts = []
     labels = {}
     for side in ("left", "right"):
@@ -67,13 +67,14 @@ def scene(mm, axis):
         labels[group[0]] = mount
         for i in range(1, 7):
             name = f"{side}_link{i}"
-            g, = np.flatnonzero(model.geom_bodyid == model.body(name).id)
+            (g,) = np.flatnonzero(model.geom_bodyid == model.body(name).id)
             group.append(int(g))
             labels[g] = name
         # Match Script 23C by link number, independent of scene geom ordering.
         for i, g in enumerate(group):
-            model.geom_rgba[g, :3] = ([.18, .66, .74] if i in (0, 1, 4, 6)
-                                      else [.84, .89, .94])
+            model.geom_rgba[g, :3] = (
+                [0.18, 0.66, 0.74] if i in (0, 1, 4, 6) else [0.84, 0.89, 0.94]
+            )
         parts.append(group)
     return model, parts, labels
 
@@ -96,12 +97,17 @@ def recording(model, side, ep):
         bad = np.flatnonzero((rad[:, k] < lo) | (rad[:, k] > hi))
         if model.jnt_limited[j] and len(bad):
             # Preserve only the previously audited offline exception.
-            if not (ep == 65 and k == 5 and np.array_equal(bad, np.arange(152, 371))
-                    and q[:, k].min() >= -180.156 and rad[:, k].max() <= hi
-                    and np.abs(np.diff(q[:, k])).max() < .22):
+            if not (
+                ep == 65
+                and k == 5
+                and np.array_equal(bad, np.arange(152, 371))
+                and q[:, k].min() >= -180.156
+                and rad[:, k].max() <= hi
+                and np.abs(np.diff(q[:, k])).max() < 0.22
+            ):
                 raise ValueError(f"Unexpected {side} {NAMES[k]} limit at {bad[0]}")
             print("WARNING: Episode 65 wrist3 outside MJCF at frames 152-370.")
-    print(f"{side}: episode {ep}, {len(q)} frames, {len(q)/FPS:.2f} seconds")
+    print(f"{side}: episode {ep}, {len(q)} frames, {len(q) / FPS:.2f} seconds")
     return model.jnt_qposadr[joints], rad
 
 
@@ -111,8 +117,8 @@ def prepare(mm, delay, axis="y"):
     a, left = recording(m, "left", 65)
     b, right = recording(m, "right", 66)
     ticks = np.arange(max(len(left), delay + len(right)))
-    li = ticks.clip(max=len(left)-1)
-    ri = (ticks-delay).clip(0, len(right)-1)
+    li = ticks.clip(max=len(left) - 1)
+    ri = (ticks - delay).clip(0, len(right) - 1)
     poses = np.empty((len(ticks), m.nq))
     poses[:, a], poses[:, b] = left[li], right[ri]
     L, R = parts
@@ -124,19 +130,32 @@ def prepare(mm, delay, axis="y"):
     count = 0
     with report.open("w", newline="") as f:
         writer = csv.writer(f)
-        writer.writerow(["frame","time_s","left_frame","right_frame","arm_mm",
-                         "arm_pair","opposite_base_mm","base_pair","below_50mm"])
+        writer.writerow(
+            [
+                "frame",
+                "time_s",
+                "left_frame",
+                "right_frame",
+                "arm_mm",
+                "arm_pair",
+                "opposite_base_mm",
+                "base_pair",
+                "below_50mm",
+            ]
+        )
         for i, q in enumerate(poses):
             d.qpos[:] = q
             mj.mj_forward(m, d)
-            dist = np.array([mj.mj_geomDistance(m,d,x,y,10.,None)
-                             for x,y in pairs]) * 1000
+            dist = (
+                np.array([mj.mj_geomDistance(m, d, x, y, 10.0, None) for x, y in pairs])
+                * 1000
+            )
             if not np.isfinite(dist).all():
                 raise ValueError(f"Invalid distance at {i}")
-            row = [i, i/FPS, li[i], ri[i]]
-            for k, idx in enumerate((dist[:36].argmin(), 36+dist[36:].argmin())):
-                x,y = pairs[idx]
-                row.extend([dist[idx], labels[x]+"/"+labels[y]])
+            row = [i, i / FPS, li[i], ri[i]]
+            for k, idx in enumerate((dist[:36].argmin(), 36 + dist[36:].argmin())):
+                x, y = pairs[idx]
+                row.extend([dist[idx], labels[x] + "/" + labels[y]])
                 if dist[idx] < worst[k]:
                     worst[k] = dist[idx]
                     if k == 0:
@@ -147,8 +166,10 @@ def prepare(mm, delay, axis="y"):
             count += failed
             writer.writerow(row + [int(failed)])
     print(f"{mm} mm | {len(poses)} samples | {count} below {THRESHOLD:g} mm")
-    for label, value, (frame, pair) in zip(("Arm", "Opposite base"), worst, (arm,base)):
-        print(f"{label}: {value:.3f} mm at frame {frame} ({frame/FPS:.2f}s), {pair}")
+    for label, value, (frame, pair) in zip(
+        ("Arm", "Opposite base"), worst, (arm, base)
+    ):
+        print(f"{label}: {value:.3f} mm at frame {frame} ({frame / FPS:.2f}s), {pair}")
     print("Report", report)
     if count:
         raise SystemExit("Sampled clearance failed. Viewer withheld.")
@@ -156,7 +177,7 @@ def prepare(mm, delay, axis="y"):
 
 
 def camera(cam):
-    cam.lookat[:] = [0, -.26, .29]
+    cam.lookat[:] = [0, -0.26, 0.29]
     cam.distance = 1.94
     cam.azimuth = 198
     cam.elevation = -26
@@ -164,9 +185,11 @@ def camera(cam):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--axis", choices=["x","y"], default="x", help="Mounting axis")
+    parser.add_argument("--axis", choices=["x", "y"], default="x", help="Mounting axis")
     parser.add_argument("--spacing", type=int, default=1000, help="Base spacing in mm")
-    parser.add_argument("--delay", type=int, default=0, help="Right start delay in frames")
+    parser.add_argument(
+        "--delay", type=int, default=0, help="Right start delay in frames"
+    )
     parser.add_argument("--check", action="store_true", help="Report only")
     args = parser.parse_args()
     if args.spacing <= 0 or not 0 <= args.delay <= 3000:
@@ -176,31 +199,33 @@ def main():
     if args.check:
         return
     import mujoco.viewer
+
     data = mj.MjData(model)
     data.qpos[:] = poses[0]
     mj.mj_forward(model, data)
-    with mujoco.viewer.launch_passive(model, data, show_left_ui=True,
-                                       show_right_ui=True) as viewer:
+    with mujoco.viewer.launch_passive(
+        model, data, show_left_ui=True, show_right_ui=True
+    ) as viewer:
         with viewer.lock():
             camera(viewer.cam)
-            if args.axis == 'x':
+            if args.axis == "x":
                 viewer.cam.azimuth = 90
                 viewer.cam.distance = 2.25
         viewer.sync()
         start = time.monotonic() + 1
         for i, q in enumerate(poses):
-            time.sleep(max(0, start + i/FPS - time.monotonic()))
+            time.sleep(max(0, start + i / FPS - time.monotonic()))
             if not viewer.is_running():
                 return
             with viewer.lock():
-                data.time = i/FPS
+                data.time = i / FPS
                 data.qpos[:] = q
                 mj.mj_forward(model, data)
             viewer.sync()
         print("Replay complete. Close the window to exit.")
         while viewer.is_running():
             viewer.sync()
-            time.sleep(.03)
+            time.sleep(0.03)
 
 
 if __name__ == "__main__":

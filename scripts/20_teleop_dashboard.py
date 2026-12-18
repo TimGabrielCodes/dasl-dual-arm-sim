@@ -18,7 +18,6 @@ import mujoco as mj
 import mujoco.viewer
 import numpy as np
 
-
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
 sys.path.insert(0, str(SCRIPTS))
@@ -30,9 +29,7 @@ MAX_Z = 40.0
 
 
 def load_script(filename, name):
-    spec = importlib.util.spec_from_file_location(
-        name, SCRIPTS / filename
-    )
+    spec = importlib.util.spec_from_file_location(name, SCRIPTS / filename)
     if spec is None or spec.loader is None:
         raise RuntimeError(filename)
     module = importlib.util.module_from_spec(spec)
@@ -66,10 +63,16 @@ class Control:
 
     def send_targets(self, *values):
         values = np.asarray(values, dtype=float)
-        limits = np.array([
-            MAX_XY, MAX_XY, MAX_Z,
-            MAX_XY, MAX_XY, MAX_Z,
-        ])
+        limits = np.array(
+            [
+                MAX_XY,
+                MAX_XY,
+                MAX_Z,
+                MAX_XY,
+                MAX_XY,
+                MAX_Z,
+            ]
+        )
 
         if (
             values.shape != (6,)
@@ -108,10 +111,7 @@ class Control:
 
 
 def build_ui(control):
-    with gr.Blocks(
-        title="DASL Teleoperation Dashboard"
-    ) as demo:
-
+    with gr.Blocks(title="DASL Teleoperation Dashboard") as demo:
         gr.Markdown(
             "# DASL | Dual-Arm Teleoperation\n"
             "MuJoCo simulation · Two RB5 followers · "
@@ -199,18 +199,10 @@ def build_ui(control):
 
 
 def main():
-    base = load_script(
-        "19b_gradio_dual_teleop.py", "dasl19b"
-    )
-    script08 = load_script(
-        "08_dual_cartesian_control.py", "dasl08"
-    )
-    script09 = load_script(
-        "09_collision_monitor.py", "dasl09"
-    )
-    script16 = load_script(
-        "16_dual_leader_teleop.py", "dasl16"
-    )
+    base = load_script("19b_gradio_dual_teleop.py", "dasl19b")
+    script08 = load_script("08_dual_cartesian_control.py", "dasl08")
+    script09 = load_script("09_collision_monitor.py", "dasl09")
+    script16 = load_script("16_dual_leader_teleop.py", "dasl16")
 
     settings = script08.load_config()
     scene = script08.load_scene()
@@ -233,10 +225,7 @@ def main():
         for side in ("left", "right")
     }
 
-    leaders = {
-        side: script16.Leader(settings, arm.start)
-        for side, arm in arms.items()
-    }
+    leaders = {side: script16.Leader(settings, arm.start) for side, arm in arms.items()}
 
     for leader in leaders.values():
         leader.clutch(True)
@@ -282,16 +271,9 @@ def main():
     print("Hardware commands: NONE\n")
 
     try:
-        with mujoco.viewer.launch_passive(
-            model, data
-        ) as viewer:
-
-            viewer.opt.flags[
-                mj.mjtVisFlag.mjVIS_CONTACTPOINT
-            ] = False
-            viewer.opt.flags[
-                mj.mjtVisFlag.mjVIS_CONTACTFORCE
-            ] = False
+        with mujoco.viewer.launch_passive(model, data) as viewer:
+            viewer.opt.flags[mj.mjtVisFlag.mjVIS_CONTACTPOINT] = False
+            viewer.opt.flags[mj.mjtVisFlag.mjVIS_CONTACTFORCE] = False
 
             viewer.cam.lookat[:] = [0, 0, 0.4]
             viewer.cam.distance = 2.2
@@ -305,16 +287,13 @@ def main():
                 tick = time.monotonic()
 
                 while not control.commands.empty():
-                    name, payload = (
-                        control.commands.get_nowait()
-                    )
+                    name, payload = control.commands.get_nowait()
 
                     if name == "pause":
                         paused = True
                         control.update(
                             paused=True,
-                            mode="Paused" if not stopped
-                            else "Stopped",
+                            mode="Paused" if not stopped else "Stopped",
                         )
 
                     elif name == "resume":
@@ -334,30 +313,25 @@ def main():
 
                     elif name == "record":
                         if writer is None and not stopped:
-                            stamp = datetime.now().strftime(
-                                "%Y%m%d_%H%M%S_%f"
-                            )
-                            path = (
-                                output_dir
-                                / f"dual_teleop_{stamp}.csv"
-                            )
+                            stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+                            path = output_dir / f"dual_teleop_{stamp}.csv"
 
-                            recording_file = path.open(
-                                "w", newline=""
-                            )
+                            recording_file = path.open("w", newline="")
                             writer = csv.writer(recording_file)
 
-                            writer.writerow([
-                                "time_s",
-                                "left_x_mm",
-                                "left_y_mm",
-                                "left_z_mm",
-                                "right_x_mm",
-                                "right_y_mm",
-                                "right_z_mm",
-                                "arm_clearance_mm",
-                                "base_clearance_mm",
-                            ])
+                            writer.writerow(
+                                [
+                                    "time_s",
+                                    "left_x_mm",
+                                    "left_y_mm",
+                                    "left_z_mm",
+                                    "right_x_mm",
+                                    "right_y_mm",
+                                    "right_z_mm",
+                                    "arm_clearance_mm",
+                                    "base_clearance_mm",
+                                ]
+                            )
 
                             frames = 0
                             control.update(
@@ -371,10 +345,7 @@ def main():
                         control.update(recording=False)
 
                 if not paused and not stopped:
-                    previous_q = {
-                        side: arm.q.copy()
-                        for side, arm in arms.items()
-                    }
+                    previous_q = {side: arm.q.copy() for side, arm in arms.items()}
 
                     try:
                         for side, arm in arms.items():
@@ -384,17 +355,11 @@ def main():
                             )
                             arm.write_to_mujoco(data)
 
-                        contacts, arm_mm, base_mm = (
-                            base.clearance(
-                                model, data, script09
-                            )
+                        contacts, arm_mm, base_mm = base.clearance(
+                            model, data, script09
                         )
 
-                        if (
-                            contacts
-                            or arm_mm < CLEARANCE_MM
-                            or base_mm < CLEARANCE_MM
-                        ):
+                        if contacts or arm_mm < CLEARANCE_MM or base_mm < CLEARANCE_MM:
                             raise RuntimeError(
                                 "Clearance threshold exceeded: "
                                 f"arm={arm_mm:.3f}, "
@@ -405,18 +370,18 @@ def main():
 
                         for side, arm in arms.items():
                             tcp, _ = arm.robot.tcp(arm.q)
-                            positions[side] = (
-                                tcp - arm.start
-                            ).round(3).tolist()
+                            positions[side] = (tcp - arm.start).round(3).tolist()
 
                         if writer is not None:
-                            writer.writerow([
-                                frames * DT,
-                                *positions["left"],
-                                *positions["right"],
-                                arm_mm,
-                                base_mm,
-                            ])
+                            writer.writerow(
+                                [
+                                    frames * DT,
+                                    *positions["left"],
+                                    *positions["right"],
+                                    arm_mm,
+                                    base_mm,
+                                ]
+                            )
 
                             frames += 1
 
@@ -450,9 +415,7 @@ def main():
 
                 viewer.sync()
 
-                remaining = DT - (
-                    time.monotonic() - tick
-                )
+                remaining = DT - (time.monotonic() - tick)
 
                 if remaining > 0:
                     time.sleep(remaining)

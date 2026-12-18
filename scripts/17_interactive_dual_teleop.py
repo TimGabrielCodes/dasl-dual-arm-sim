@@ -16,7 +16,6 @@ import mujoco as mj
 import mujoco.viewer
 import numpy as np
 
-
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
 TAEUK = ROOT.parent / "rb5-lunchbox-packing"
@@ -26,9 +25,7 @@ sys.path.insert(0, str(TAEUK))
 
 
 def load_script(filename, name):
-    spec = importlib.util.spec_from_file_location(
-        name, SCRIPTS / filename
-    )
+    spec = importlib.util.spec_from_file_location(name, SCRIPTS / filename)
     if spec is None or spec.loader is None:
         raise RuntimeError(f"Cannot import {filename}")
     module = importlib.util.module_from_spec(spec)
@@ -50,15 +47,9 @@ def command_reader(commands):
 
 
 def main():
-    script08 = load_script(
-        "08_dual_cartesian_control.py", "dasl_script08"
-    )
-    script09 = load_script(
-        "09_collision_monitor.py", "dasl_script09"
-    )
-    script16 = load_script(
-        "16_dual_leader_teleop.py", "dasl_script16"
-    )
+    script08 = load_script("08_dual_cartesian_control.py", "dasl_script08")
+    script09 = load_script("09_collision_monitor.py", "dasl_script09")
+    script16 = load_script("16_dual_leader_teleop.py", "dasl_script16")
 
     settings = script08.load_config()
     scene = script08.load_scene()
@@ -66,12 +57,8 @@ def main():
 
     assert model.ngeom == 14
 
-    left_root = mj.mj_name2id(
-        model, mj.mjtObj.mjOBJ_BODY, "left_link1"
-    )
-    right_root = mj.mj_name2id(
-        model, mj.mjtObj.mjOBJ_BODY, "right_link1"
-    )
+    left_root = mj.mj_name2id(model, mj.mjtObj.mjOBJ_BODY, "left_link1")
+    right_root = mj.mj_name2id(model, mj.mjtObj.mjOBJ_BODY, "right_link1")
 
     for root, base, y in (
         (left_root, 0, -0.350),
@@ -84,23 +71,13 @@ def main():
     left_ids = scene.get_joint_indices(model, "left_")
     right_ids = scene.get_joint_indices(model, "right_")
 
-    q0 = np.asarray(
-        settings.ready_pose.joints_deg, dtype=float
-    )
+    q0 = np.asarray(settings.ready_pose.joints_deg, dtype=float)
 
-    left_arm = script08.SimulatedArm(
-        "LEFT", left_ids, q0, settings
-    )
-    right_arm = script08.SimulatedArm(
-        "RIGHT", right_ids, q0, settings
-    )
+    left_arm = script08.SimulatedArm("LEFT", left_ids, q0, settings)
+    right_arm = script08.SimulatedArm("RIGHT", right_ids, q0, settings)
 
-    left_leader = script16.Leader(
-        settings, left_arm.start
-    )
-    right_leader = script16.Leader(
-        settings, right_arm.start
-    )
+    left_leader = script16.Leader(settings, left_arm.start)
+    right_leader = script16.Leader(settings, right_arm.start)
 
     arms = {"l": left_arm, "r": right_arm}
     leaders = {"l": left_leader, "r": right_leader}
@@ -125,12 +102,8 @@ def main():
     print("Hardware commands: NONE\n")
 
     with mujoco.viewer.launch_passive(model, data) as viewer:
-        viewer.opt.flags[
-            mj.mjtVisFlag.mjVIS_CONTACTPOINT
-        ] = False
-        viewer.opt.flags[
-            mj.mjtVisFlag.mjVIS_CONTACTFORCE
-        ] = False
+        viewer.opt.flags[mj.mjtVisFlag.mjVIS_CONTACTPOINT] = False
+        viewer.opt.flags[mj.mjtVisFlag.mjVIS_CONTACTFORCE] = False
 
         viewer.cam.lookat[:] = [0, 0, 0.4]
         viewer.cam.distance = 2.2
@@ -166,8 +139,7 @@ def main():
                             f"actual={np.round(actual, 2)}"
                         )
                     print(
-                        "Minimum observed clearance:",
-                        round(minimum_clearance, 3), "mm"
+                        "Minimum observed clearance:", round(minimum_clearance, 3), "mm"
                     )
                     continue
 
@@ -203,8 +175,7 @@ def main():
                     leader.move_to(new_position)
 
                     print(
-                        f"{parts[0].upper()} leader moved "
-                        f"{direction * amount:+.1f} mm"
+                        f"{parts[0].upper()} leader moved {direction * amount:+.1f} mm"
                     )
                     continue
 
@@ -220,24 +191,18 @@ def main():
             left_arm.write_to_mujoco(data)
             right_arm.write_to_mujoco(data)
 
-            contacts, distances = script09.check_collisions(
-                model, data
-            )
+            contacts, distances = script09.check_collisions(model, data)
 
             if not distances:
                 raise RuntimeError("No inter-arm geometry pairs")
 
             arm_clearance = distances[0][0] * 1000.0
-            minimum_clearance = min(
-                minimum_clearance, arm_clearance
-            )
+            minimum_clearance = min(minimum_clearance, arm_clearance)
 
             opposite_base = float("inf")
 
             for geom_id in range(model.ngeom):
-                name = model.body(
-                    int(model.geom_bodyid[geom_id])
-                ).name
+                name = model.body(int(model.geom_bodyid[geom_id])).name
 
                 if name.startswith("left_"):
                     base_id = 1
@@ -246,24 +211,22 @@ def main():
                 else:
                     continue
 
-                distance = float(
-                    mj.mj_geomDistance(
-                        model, data, base_id, geom_id,
-                        10.0, np.zeros(6)
+                distance = (
+                    float(
+                        mj.mj_geomDistance(
+                            model, data, base_id, geom_id, 10.0, np.zeros(6)
+                        )
                     )
-                ) * 1000.0
+                    * 1000.0
+                )
 
                 opposite_base = min(opposite_base, distance)
 
-            if (
-                contacts
-                or arm_clearance < 50.0
-                or opposite_base < 50.0
-            ):
+            if contacts or arm_clearance < 50.0 or opposite_base < 50.0:
                 print(
                     "SAFETY STOP:",
                     f"arm={arm_clearance:.3f} mm,",
-                    f"opposite_base={opposite_base:.3f} mm"
+                    f"opposite_base={opposite_base:.3f} mm",
                 )
                 break
 
