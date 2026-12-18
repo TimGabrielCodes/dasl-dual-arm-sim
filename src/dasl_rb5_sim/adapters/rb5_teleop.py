@@ -20,6 +20,7 @@ class RB5TeleopAdapter:
         # Reuse our existing four-arm integration.
         from . import channel
         self._control = channel
+        self.ready_poses = None
 
         # Script 21 resolves the original teleoperation repository.
         self._leader = self._control.v
@@ -52,9 +53,23 @@ class RB5TeleopAdapter:
         if side not in self._control.SIDES:
             raise ValueError(f"Unknown robot side: {side}")
 
+        settings = self.settings
+
+        if self.ready_poses is not None:
+
+            from copy import deepcopy
+
+            settings = deepcopy(settings)
+
+            index = self._control.SIDES.index(side)
+
+            settings.ready_pose.joints_deg = (
+                self.ready_poses[index].tolist()
+            )
+
         return self._control.Channel(
             model,
-            self.settings,
+            settings,
             side,
             chain,
         )
@@ -65,6 +80,50 @@ class RB5TeleopAdapter:
             self.create_channel(model, side, chains[side])
             for side in sides
         ]
+
+    def recovery_channels(
+        self,
+        model,
+        chains,
+        arms,
+        angles,
+        enabled,
+    ):
+        """Build independent controllers at the accepted pose."""
+
+        from copy import copy
+
+        # Preserve the original reset configuration.
+        backend = copy(self)
+
+        backend.ready_poses = [
+            arm.q.copy()
+            for arm in arms
+        ]
+
+        fresh = backend.create_channels(
+            model,
+            chains,
+            [arm.side for arm in arms],
+        )
+
+        # Establish controller references without applying
+        # movement to either simulated follower.
+        for arm, q, engaged in zip(
+            fresh,
+            angles,
+            enabled,
+            strict=True,
+        ):
+
+            for pressed in (False, engaged, engaged):
+
+                arm.hand.update(
+                    q,
+                    self._leader.handle(pressed, 500),
+                )
+
+        return fresh
 
     def describe(self) -> None:
         """Print the active simulation backend configuration."""

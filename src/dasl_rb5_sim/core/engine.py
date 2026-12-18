@@ -202,10 +202,27 @@ class Simulation:
         }
 
 
+    def recover(self, leader_targets, clutches=None):
+        """Retry one corrected command from the accepted pose.
+
+        Existing controller state is preserved if the
+        recovery candidate fails validation.
+        """
+
+        if clutches is None:
+            clutches = tuple(self.enabled)
+
+        return self.step(
+            leader_targets,
+            clutches=clutches,
+            reanchor=True,
+        )
+
     def step(
         self,
         leader_targets,
         clutches=(True, True),
+        *, reanchor=False,
     ) -> dict:
         """Advance one kinematic control interval.
 
@@ -275,7 +292,20 @@ class Simulation:
         )
 
         # Isolate controller state during candidate evaluation.
-        candidate_arms = deepcopy(self.arms)
+        if reanchor:
+
+            # Build fresh candidate controllers without
+            # modifying the accepted simulation state.
+            candidate_arms = self.backend.recovery_channels(
+                self.model,
+                self.chains,
+                self.arms,
+                self.observe()["leader_positions"],
+                self.enabled,
+            )
+
+        else:
+            candidate_arms = deepcopy(self.arms)
 
         # Create independent candidate simulation data.
         trial = mj.MjData(self.model)

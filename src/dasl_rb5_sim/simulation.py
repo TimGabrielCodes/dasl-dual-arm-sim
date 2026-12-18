@@ -172,7 +172,7 @@ class Simulation(SimulationEngine):
         super().reset()
         self.render()
 
-    def step(self, leader_targets, clutches=(True, True)) -> dict:
+    def step(self, leader_targets, clutches=(True, True), *, reanchor=False) -> dict:
         """Execute one validated control interval."""
         if self._closed:
             raise RuntimeError("Simulation is closed.")
@@ -180,6 +180,7 @@ class Simulation(SimulationEngine):
         result = super().step(
             leader_targets,
             clutches=clutches,
+            reanchor=reanchor,
         )
 
         # Rejected movements retain the previously accepted pose.

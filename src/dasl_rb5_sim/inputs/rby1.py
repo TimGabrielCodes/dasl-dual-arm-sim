@@ -175,6 +175,7 @@ def drive(sim, read):
     print("Release both handles and hold still until READY.")
 
     ready = False
+    held = False
 
     while sim.is_running():
 
@@ -190,13 +191,35 @@ def drive(sim, read):
             sim.render()
 
         else:
-            result = sim.step(
+            advance = sim.recover if held else sim.step
+            result = advance(
                 q,
                 clutches=buttons,
             )
 
             if not result["accepted"]:
-                raise RuntimeError(result["reason"])
+                if not held:
+                    print(
+                        "HELD |",
+                        result["reason"],
+                        "| Release both buttons and adjust.",
+                    )
+
+                held = True
+                ready = False
+
+                sim.render()
+
+                time.sleep(
+                    max(
+                        0,
+                        sim.dt - (time.monotonic() - start),
+                    )
+                )
+
+                continue
+
+            held = False
 
             actual = result["observation"][
                 "leader_positions"

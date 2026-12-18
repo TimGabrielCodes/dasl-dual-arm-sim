@@ -78,62 +78,6 @@ class GradioInterface:
                 fields or [gr.skip()] * 16
             )
 
-    def _resume_step(self):
-        """Start a fresh controller reference at the accepted pose."""
-
-        from copy import copy
-
-        sim = self.sim
-
-        # Preserve the previously validated controllers.
-        previous = sim.arms
-
-        # Create a temporary backend without changing the
-        # configured home positions used by reset().
-        backend = copy(sim.backend)
-
-        backend.ready_poses = np.stack([
-            arm.q for arm in previous
-        ])
-
-        # Initialize new planners using the current follower
-        # positions instead of the original ready pose.
-        fresh = backend.create_channels(
-            sim.model,
-            sim.chains,
-            sim.scene.SIDES,
-        )
-
-        angles = sim.observe()["leader_positions"]
-
-        # Establish clutch references at the held position.
-        # No follower motion is applied during this process.
-        for arm, q, engaged in zip(
-            fresh,
-            angles,
-            sim.enabled,
-        ):
-            for pressed in (False, engaged, engaged):
-                arm.hand.update(
-                    q,
-                    backend._leader.handle(pressed, 500),
-                )
-
-        # Validate the recovery through the existing engine.
-        sim.arms = fresh
-
-        try:
-            return sim.step(
-                self.target,
-                clutches=tuple(self.clutches),
-            )
-
-        finally:
-            # The engine replaces sim.arms when a candidate
-            # is accepted. Otherwise restore the old controllers.
-            if sim.arms is fresh:
-                sim.arms = previous
-
     def tick(self):
         """Process one simulation control interval."""
 
@@ -179,7 +123,7 @@ class GradioInterface:
             return
 
         if recovering:
-            result = self._resume_step()
+            result = self.sim.recover(self.target, clutches=tuple(self.clutches))
 
             if result["accepted"]:
                 print("RECOVERED | Controller reference restored.")
