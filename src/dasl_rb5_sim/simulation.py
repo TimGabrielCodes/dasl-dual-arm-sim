@@ -15,6 +15,12 @@ class Simulation(SimulationEngine):
 
     def __init__(self, *, viewer: bool = False):
         # Initialize viewer attributes before the engine calls reset.
+
+        from dasl_rb5_sim.visualization.layers import VisualizationLayers
+
+        self.layers = VisualizationLayers(joint_labels=False)
+        self._joint_labels = None
+
         self._viewer_enabled = viewer
         self._viewer = None
         self._display_data = None
@@ -62,6 +68,10 @@ class Simulation(SimulationEngine):
         def overhead_camera(cam):
             self.scene.camera(cam, top=True)
 
+        from dasl_rb5_sim.visualization.joint_labels import JointLabels
+
+        self._joint_labels = JointLabels(self.model)
+
         viewer = SimulationViewer(
             self.model,
             self._display_data,
@@ -84,6 +94,7 @@ class Simulation(SimulationEngine):
 
         return self._viewer.is_running()
 
+
     def render(self) -> None:
         """Display only the latest accepted simulation pose."""
         if self._viewer is None:
@@ -101,7 +112,21 @@ class Simulation(SimulationEngine):
                 self._display_data,
             )
 
-        # Process keyboard events and synchronize graphics.
+            # Rebuild custom annotations for the current pose.
+            scene = self._viewer.user_scn
+            scene.ngeom = 0
+
+            if (
+                self.layers.visible("joint_labels")
+                and self._joint_labels is not None
+            ):
+                self._joint_labels.draw(
+                    scene,
+                    self._display_data,
+                    self._viewer.cam,
+                )
+
+        # Synchronize graphics outside the viewer lock.
         self._viewer.sync()
 
     def reset(self) -> None:
