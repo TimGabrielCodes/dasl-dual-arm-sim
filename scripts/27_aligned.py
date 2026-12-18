@@ -60,7 +60,7 @@ def visual(parent, shape, size, color, **kwargs):
     )
 
 
-def make_scene():
+def make_scene(*, rig=None):
     xml = ET.fromstring("""
     <mujoco model="DASL | Virtual leaders and RB5 followers">
       <compiler angle="radian"/>
@@ -147,6 +147,9 @@ def make_scene():
         visual(body, "capsule", ".015", color, fromto="0 0 0 0 0 -.085")
         chains[side] = names
 
+    if rig is not None:
+        rig.build(world)
+
     spec = mj.MjSpec.from_string(ET.tostring(xml, encoding="unicode"))
     children = []
     for side, x in zip(SIDES, (0.5, -0.5)):
@@ -163,7 +166,10 @@ def make_scene():
             child,
             prefix=side + "_",
             suffix="",
-            frame=spec.worldbody.add_frame(pos=[x, 0, 0]),
+            frame=(
+                spec.worldbody.add_frame(pos=[x, 0, 0])
+                if rig is None else rig.frame(spec, side)
+            ),
         )
     m = spec.compile()
     if m.nq != 26 or m.njnt != 26:
