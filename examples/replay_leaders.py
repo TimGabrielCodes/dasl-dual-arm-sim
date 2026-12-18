@@ -32,6 +32,13 @@ def main():
         action="store_true",
     )
 
+    parser.add_argument(
+        "--timing",
+        choices=["fixed", "timestamp"],
+        default="fixed",
+        help="Select replay timing strategy.",
+    )
+
     args = parser.parse_args()
 
     with Simulation(
@@ -44,6 +51,22 @@ def main():
             sim,
             args.input,
             realtime=args.viewer,
+            timing=args.timing,
+        )
+
+        duration = np.ptp(result["source_time_s"])
+
+        span = np.ptp(result["time_s"])
+
+        print(
+            f"{args.timing} | "
+            f"Source {duration:.6f} s | "
+            f"Replay {span:.6f} s"
+        )
+
+        print(
+            f"Duration difference "
+            f"{(span-duration)*1000:+.3f} ms"
         )
 
         out = current_run().file(

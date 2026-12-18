@@ -123,29 +123,106 @@ def load(path, sim):
     return frames
 
 
-def replay_leaders(sim, path, *, realtime=False):
-    """Advance an open simulation once per CSV row.
+def resample(frames, dt):
+    """Resample recorded measurements onto the simulation clock.
 
-    Parameters
-    ----------
-    sim:
-        Active DASL simulation.
+    Joint angles use linear interpolation.
+    Clutch buttons retain their most recent recorded state.
+    """
 
-    path:
-        Path to a recorded leader CSV.
+    stamps, angles, buttons = zip(*frames)
+
+    # Normalize the recording to start at zero.
+    t = np.asarray(stamps, dtype=float) - stamps[0]
+
+    if (
+        dt <= 0
+        or not np.isfinite(dt)
+        or np.any(np.diff(t) <= 0)
+    ):
+        raise ValueError("Invalid replay timing")
+
+    # Include the final measurement.
+    grid = np.arange(
+        int(np.ceil(t[-1] / dt - 1e-10)) + 1
+    ) * dt
+
+    # Interpolate all fourteen leader joints independently.
+    q = np.asarray(angles).reshape(len(t), 14)
+
+    targets = np.stack(
+        [
+            np.interp(grid, t, col)
+            for col in q.T
+        ],
+        axis=1,
+    )
+
+    targets = targets.reshape(-1, 2, 7)
+
+    # Preserve the exact final requested configuration.
+    targets[-1] = angles[-1]
+
+    # Hold each physical clutch state until its next change.
+    idx = np.searchsorted(
+        t,
+        grid + dt * 1e-10,
+        side="right",
+    ) - 1
+
+    raw = np.asarray(buttons, dtype=bool)
+
+    def transitions(b):
+        return np.count_nonzero(
+            b[1:] != b[:-1],
+            axis=0,
+        )
+
+    # Never silently discard a physical clutch transition.
+    if np.any(
+        transitions(raw[idx]) != transitions(raw)
+    ):
+        raise ValueError(
+            "Clutch event lost at this timestep. Use fixed mode."
+        )
+
+    return [
+        (time_s, q, buttons[j])
+        for time_s, q, j in zip(grid, targets, idx)
+    ]
+
+
+def replay_leaders(
+    sim,
+    path,
+    *,
+    realtime=False,
+    timing="fixed",
+):
+    """Replay recorded RB-Y1 measurements.
+
+    fixed:
+        Advance once per recorded measurement.
+
+    timestamp:
+        Resample measurements onto the simulation clock.
 
     realtime:
-        Pace playback using recorded wall-clock timing.
-
-    Returns
-    -------
-    Dictionary containing recorded inputs, simulated
-    robot configurations and Cartesian endpoints.
+        Pace execution according to the selected timeline.
     """
 
     path = Path(path)
 
-    frames = load(path, sim)
+    source = load(path, sim)
+
+    if timing not in ("fixed", "timestamp"):
+        raise ValueError("Unknown timing mode")
+
+    frames = (
+        source
+        if timing == "fixed"
+        else resample(source, sim.dt)
+    )
 
     def advance(q, buttons, label):
         """Execute one validated control interval."""
@@ -214,7 +291,7 @@ def replay_leaders(sim, path, *, realtime=False):
         obs = advance(
             q,
             buttons,
-            f"CSV line {i + 2}",
+            f"CSV line {i + 2}" if timing == "fixed" else f"Tick {i} at {t:.4f} s",
         )
 
         # Preserve accepted robot configurations.
@@ -228,7 +305,16 @@ def replay_leaders(sim, path, *, realtime=False):
 
     return {
         "source": str(path.resolve()),
-        "source_time_s": np.asarray(stamps),
+        "timing": timing,
+        "source_time_s": np.array(
+            [row[0] for row in source]
+        ),
+        "source_buttons": np.array(
+            [row[2] for row in source]
+        ),
+        "source_targets_rad": np.stack(
+            [row[1] for row in source]
+        ),
         "leader_targets_rad": np.asarray(targets),
         "buttons": np.asarray(buttons),
         "follower_endpoints_m": np.asarray(tips),
