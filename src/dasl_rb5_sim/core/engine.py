@@ -22,7 +22,12 @@ from dasl_rb5_sim.adapters.rb5_teleop import RB5TeleopAdapter
 class Simulation:
     """Manage the DASL four-arm simulation environment."""
 
-    def __init__(self, *, workstation=None) -> None:
+    def __init__(
+        self,
+        *,
+        workstation=None,
+        workstation_clearance=0.020,
+    ) -> None:
         # Select the requested simulation environment.
         self.workstation = workstation
 
@@ -46,6 +51,19 @@ class Simulation:
         self.model, self.chains, self.pairs = (
             self.scene.make_scene(rig=self.workstation)
         )
+
+        # Optional workstation collision monitoring.
+        self.workstation_monitor = None
+
+        if workstation is not None:
+            from dasl_rb5_sim.safety.collision import (
+                WorkstationMonitor,
+            )
+
+            self.workstation_monitor = WorkstationMonitor(
+                self.model,
+                limit=workstation_clearance,
+            )
 
         # Preserve the validated starting leader configuration.
         # Angles are expressed in degrees at this boundary.
@@ -118,6 +136,13 @@ class Simulation:
             or distances.min() < 0.05
         ):
             raise ValueError("Invalid initial RB5 clearance.")
+
+        # Check the workstation before publishing the reset pose.
+        if self.workstation_monitor is not None:
+            reason = self.workstation_monitor.violation(data)
+
+            if reason is not None:
+                raise ValueError(reason)
 
         # Publish the pose only after validation succeeds.
         self.data = data
@@ -326,6 +351,18 @@ class Simulation:
                 "observation": self.observe(),
                 "minimum_clearance": clearance,
             }
+
+        # Check all moving RB5 links against the workstation.
+        if self.workstation_monitor is not None:
+            reason = self.workstation_monitor.violation(trial)
+
+            if reason is not None:
+                return {
+                    "accepted": False,
+                    "reason": reason,
+                    "observation": self.observe(),
+                    "minimum_clearance": clearance,
+                }
 
         # Commit the validated controller and robot state together.
         self.arms = candidate_arms

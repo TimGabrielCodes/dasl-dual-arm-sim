@@ -18,6 +18,7 @@ class Simulation(SimulationEngine):
         *,
         viewer: bool = False,
         workstation=None,
+        workstation_clearance=0.020,
     ):
         # Initialize viewer attributes before the engine calls reset.
 
@@ -31,7 +32,10 @@ class Simulation(SimulationEngine):
         self._display_data = None
         self._closed = False
 
-        super().__init__(workstation=workstation)
+        super().__init__(
+            workstation=workstation,
+            workstation_clearance=workstation_clearance,
+        )
 
     def __enter__(self):
         """Open the optional viewer when entering the context."""

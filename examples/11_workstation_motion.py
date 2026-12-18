@@ -121,7 +121,7 @@ def run_experiment(sim, title, offsets, clutches):
                 f"{side} follower moved unexpectedly."
             )
 
-    print(f"\nMinimum clearance: {minimum * 1000:.3f} mm")
+    print(f"\nMinimum inter-arm clearance: {minimum * 1000:.3f} mm")
     print("Experiment: PASS")
 
     return True
@@ -133,7 +133,7 @@ def main():
     print("\n===== DASL WORKSTATION TELEOPERATION =====")
     print("Hardware commands: NONE")
     print("Camera toggle: V")
-    print("Workstation collision validation: pending")
+
 
     experiments = [
         (
@@ -167,6 +167,17 @@ def main():
         viewer=True,
         workstation=workstation,
     ) as sim:
+
+        monitor = sim.workstation_monitor
+
+        if monitor is not None:
+            print("Workstation monitoring: ENABLED")
+            print("Workstation geometry pairs:", len(monitor.pairs))
+            print(
+                f"Workstation threshold: {monitor.limit * 1000:.1f} mm"
+            )
+        else:
+            print("Workstation monitoring: DISABLED")
 
         for title, offsets, clutches in experiments:
             if not run_experiment(
