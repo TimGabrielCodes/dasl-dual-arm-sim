@@ -13,7 +13,12 @@ from dasl_rb5_sim.core.engine import Simulation as SimulationEngine
 class Simulation(SimulationEngine):
     """DASL RB5 simulation with optional graphical visualization."""
 
-    def __init__(self, *, viewer: bool = False):
+    def __init__(
+        self,
+        *,
+        viewer: bool = False,
+        workstation=None,
+    ):
         # Initialize viewer attributes before the engine calls reset.
 
         from dasl_rb5_sim.visualization.layers import VisualizationLayers
@@ -26,7 +31,7 @@ class Simulation(SimulationEngine):
         self._display_data = None
         self._closed = False
 
-        super().__init__()
+        super().__init__(workstation=workstation)
 
     def __enter__(self):
         """Open the optional viewer when entering the context."""
@@ -62,11 +67,37 @@ class Simulation(SimulationEngine):
         mj.mj_forward(self.model, self._display_data)
 
         # Reuse the existing aligned camera configurations.
+        def configure_camera(cam, top):
+            """Select camera settings for the active environment."""
+
+            if self.workstation is None:
+                self.scene.camera(cam, top=top)
+                return
+
+            rig = self.workstation
+
+            leader_x = getattr(rig, "leader_x", 0.0)
+            leader_y = getattr(rig, "leader_y", 0.0)
+
+            cam.lookat[:] = [
+                leader_x / 2,
+                leader_y / 2,
+                rig.shoulder_height * 0.60,
+            ]
+
+            cam.distance = max(
+                3.4,
+                2.45 + abs(leader_x),
+            )
+
+            cam.azimuth = 90
+            cam.elevation = -89 if top else -14
+
         def default_camera(cam):
-            self.scene.camera(cam, top=False)
+            configure_camera(cam, False)
 
         def overhead_camera(cam):
-            self.scene.camera(cam, top=True)
+            configure_camera(cam, True)
 
         from dasl_rb5_sim.visualization.joint_labels import JointLabels
 

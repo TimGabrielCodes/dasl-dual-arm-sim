@@ -22,19 +22,29 @@ from dasl_rb5_sim.adapters.rb5_teleop import RB5TeleopAdapter
 class Simulation:
     """Manage the DASL four-arm simulation environment."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, workstation=None) -> None:
+        # Select the requested simulation environment.
+        self.workstation = workstation
+
         # Reuse the existing aligned four-arm scene.
         self.scene = import_module("27_aligned")
 
         # Use the existing DASL teleoperation implementation.
-        self.backend = RB5TeleopAdapter()
+        if workstation is None:
+            self.backend = RB5TeleopAdapter()
+        else:
+            from dasl_rb5_sim.adapters.workstation import (
+                WorkstationAdapter,
+            )
+
+            self.backend = WorkstationAdapter(workstation)
 
         # Read the configured control period.
         self.dt = self.backend.period
 
         # Create the MuJoCo environment.
         self.model, self.chains, self.pairs = (
-            self.scene.make_scene()
+            self.scene.make_scene(rig=self.workstation)
         )
 
         # Preserve the validated starting leader configuration.
