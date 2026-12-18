@@ -26,9 +26,11 @@ class Simulation:
         *,
         workstation=None,
         workstation_clearance=0.020,
+        planner_factory=None,
     ) -> None:
         # Select the requested simulation environment.
         self.workstation = workstation
+        self.planner_factory = planner_factory
 
         # Reuse the existing aligned four-arm scene.
         from ..scenes import aligned
@@ -78,6 +80,28 @@ class Simulation:
         # Initialize both independent control channels.
         self.episode = 0
         self.reset()
+
+    def _attach_planners(self, arms):
+        """Initialize independent Cartesian planners."""
+
+        if self.planner_factory is None:
+            return
+
+        for arm in arms:
+
+            arm.planner = self.planner_factory(arm.side)
+
+            if not callable(
+                getattr(arm.planner, "plan", None)
+            ):
+                raise TypeError(
+                    "Expected a planner with plan(state)"
+                )
+
+        if arms[0].planner is arms[1].planner:
+            raise ValueError(
+                "Return a fresh planner for each arm"
+            )
 
     def reset(self) -> None:
         """Restore both leaders and followers to their initial poses."""
@@ -151,6 +175,7 @@ class Simulation:
                 arm.mount = np.array([self.scene.FLAT_X[arm.side], 0.0, 0.0])
 
         self.episode += 1
+        self._attach_planners(arms)
         self.data = data
         self.arms = arms
 
@@ -304,6 +329,7 @@ class Simulation:
                 self.enabled,
             )
 
+            self._attach_planners(candidate_arms)
         else:
             candidate_arms = deepcopy(self.arms)
 

@@ -19,6 +19,7 @@ class Simulation(SimulationEngine):
         viewer: bool = False,
         workstation=None,
         workstation_clearance=0.020,
+        planner_factory=None,
     ):
         # Initialize viewer attributes before the engine calls reset.
 
@@ -35,6 +36,7 @@ class Simulation(SimulationEngine):
         super().__init__(
             workstation=workstation,
             workstation_clearance=workstation_clearance,
+            planner_factory=planner_factory,
         )
 
     def __enter__(self):

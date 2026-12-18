@@ -15,6 +15,8 @@ class Channel:
 
     def __init__(self, m, settings, side, chain):
         self.side = side
+        self.planner = None
+        self.dt = settings.servo.period_s
         self.index = SIDES.index(side)
         self.mount = np.array([FLAT_X[side], 0, 0])
         self.rotation = np.eye(3)
@@ -33,6 +35,44 @@ class Channel:
         self.angles = angles
         goal = self.hand.update(angles, v.handle(pressed, 500))
         p, r = self.robot.tcp(self.q)
+        if self.planner is not None:
+
+            from ..planners import PlannerInput
+
+            # Only generate new targets when engaged.
+            if pressed and self.hand.clutch.engaged:
+
+                state = PlannerInput(
+                    side=self.side,
+                    dt_s=self.dt,
+                    current_m=p / 1000,
+                    goal_m=np.asarray(goal) / 1000,
+                    joints_rad=np.deg2rad(self.q),
+                )
+
+                # Public API uses meters.
+                # Existing DASL implementation uses millimeters.
+                goal = (
+                    np.asarray(
+                        self.planner.plan(state),
+                        dtype=float,
+                    )
+                    * 1000
+                )
+
+                if (
+                    goal.shape != (3,)
+                    or not np.isfinite(goal).all()
+                ):
+                    raise ValueError(
+                        f"{self.side} planner must return finite XYZ"
+                    )
+
+            else:
+                # Hold follower position when disengaged.
+                goal = p.copy()
+
+        # Preserve the original DASL motion planner.
         step = self.plan.step(goal, np.r_[p, zyx_from_rot(r)], self.q)
 
         # Preserve the original teleoperation planner diagnostics.
