@@ -21,6 +21,7 @@ class Simulation(SimulationEngine):
         workstation_clearance=0.020,
         planner_factory=None,
         kinematics_factory=None,
+        collision_monitor=None,
     ):
         # Initialize viewer attributes before the engine calls reset.
 
@@ -39,6 +40,7 @@ class Simulation(SimulationEngine):
             workstation_clearance=workstation_clearance,
             planner_factory=planner_factory,
             kinematics_factory=kinematics_factory,
+            collision_monitor=collision_monitor,
         )
 
     def __enter__(self):

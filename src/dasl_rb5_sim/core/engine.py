@@ -28,6 +28,7 @@ class Simulation:
         workstation_clearance=0.020,
         planner_factory=None,
         kinematics_factory=None,
+        collision_monitor=None,
     ) -> None:
         # Select the requested simulation environment.
         self.workstation = workstation
@@ -58,6 +59,13 @@ class Simulation:
 
         # Optional workstation collision monitoring.
         self.workstation_monitor = None
+        from ..safety.arm_monitor import ArmMonitor
+
+        self.arm_monitor = ArmMonitor(
+            self.model,
+            collision_monitor,
+        )
+
 
         if workstation is not None:
             from dasl_rb5_sim.safety.collision import (
@@ -173,6 +181,11 @@ class Simulation:
 
             if reason is not None:
                 raise ValueError(reason)
+
+        reason = self.arm_monitor.violation(data)
+
+        if reason is not None:
+            raise ValueError(reason)
 
         # Publish the pose only after validation succeeds.
         if self.workstation is None:
@@ -435,6 +448,16 @@ class Simulation:
                 }
 
         # Commit the validated controller and robot state together.
+        reason = self.arm_monitor.violation(trial)
+
+        if reason is not None:
+            return {
+                "accepted": False,
+                "reason": reason,
+                "observation": self.observe(),
+                "minimum_clearance": clearance,
+            }
+
         self.arms = candidate_arms
         self.data = trial
         self.current = candidate_current
