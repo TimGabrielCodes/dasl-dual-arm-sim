@@ -38,6 +38,7 @@ from teleop.follow import TargetFollower
 from teleop.kinematics import zyx_from_rot
 
 SIDES = ("left", "right")
+FLAT_X = {"left": 0.5, "right": -0.5}
 BASE = np.array([0.0, 1.14, 0.59])
 TURN = np.array([[0.0, 1, 0], [-1.0, 0, 0], [0, 0, 1]])
 INK = ".09 .15 .22 1"
@@ -152,7 +153,8 @@ def make_scene(*, rig=None):
 
     spec = mj.MjSpec.from_string(ET.tostring(xml, encoding="unicode"))
     children = []
-    for side, x in zip(SIDES, (0.5, -0.5)):
+    for side in SIDES:
+        x = FLAT_X[side]
         child = mj.MjSpec.from_file(str(MODEL_PATH))
         children.append(child)
         child.worldbody.geoms[0].name = "mount"

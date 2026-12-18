@@ -76,6 +76,7 @@ class Simulation:
         )
 
         # Initialize both independent control channels.
+        self.episode = 0
         self.reset()
 
     def reset(self) -> None:
@@ -145,6 +146,11 @@ class Simulation:
                 raise ValueError(reason)
 
         # Publish the pose only after validation succeeds.
+        if self.workstation is None:
+            for arm in arms:
+                arm.mount = np.array([self.scene.FLAT_X[arm.side], 0.0, 0.0])
+
+        self.episode += 1
         self.data = data
         self.arms = arms
 

@@ -16,7 +16,6 @@ class RecordedSimulation(Simulation):
         self.folder.mkdir(parents=True, exist_ok=True)
 
         self.rows = []
-        self.episode = 0
 
         super().__init__(**kwargs)
 
@@ -55,14 +54,22 @@ class RecordedSimulation(Simulation):
 
         self.rows.clear()
 
+    def close(self):
+        """Flush the final episode and always release the viewer."""
+        if self._closed:
+            return
+
+        try:
+            self.save_episode()
+        finally:
+            super().close()
+
     def reset(self):
         """Save the previous episode before resetting."""
 
         self.save_episode()
 
         super().reset()
-
-        self.episode += 1
 
         # Record the initial home configuration.
         self.capture()

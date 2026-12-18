@@ -538,11 +538,9 @@ class Regression(unittest.TestCase):
                 )
 
     # ========================================================
-    # KNOWN DEFECTS
-    # Remove each decorator when its defect is corrected.
+    # Episode and mounting regressions
     # ========================================================
 
-    @unittest.expectedFailure
     def test_reset_is_not_recovery(self):
 
         events = [
@@ -557,7 +555,6 @@ class Regression(unittest.TestCase):
 
         self.assertNotIn("RECOVERED", events)
 
-    @unittest.expectedFailure
     def test_close_saves_episode(self):
 
         folder = self.folder()
@@ -577,7 +574,6 @@ class Regression(unittest.TestCase):
             1,
         )
 
-    @unittest.expectedFailure
     def test_flat_mounts(self):
 
         with Simulation() as s:

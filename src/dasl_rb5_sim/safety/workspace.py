@@ -17,6 +17,7 @@ class WorkspaceDiagnostics:
     def __init__(self, sim):
 
         self.sim = sim
+        self.episode = sim.episode
 
         self.previous = {
             "left": False,
@@ -41,6 +42,7 @@ class WorkspaceDiagnostics:
         self.writer = csv.writer(self.file)
 
         self.writer.writerow([
+            "episode",
             "time_s",
             "side",
             "event",
@@ -55,6 +57,10 @@ class WorkspaceDiagnostics:
 
     def inspect(self):
         """Read the latest accepted controller diagnostics."""
+
+        if self.episode != self.sim.episode:
+            self.episode = self.sim.episode
+            self.previous = dict.fromkeys(self.previous, False)
 
         messages = []
 
@@ -92,6 +98,7 @@ class WorkspaceDiagnostics:
                     self.counts[side] += 1
 
                 self.writer.writerow([
+                    self.episode,
                     float(self.sim.data.time),
                     side,
                     event,
