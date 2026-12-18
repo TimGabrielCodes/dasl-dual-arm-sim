@@ -1,4 +1,4 @@
-"""Example 01: Initialize and inspect the DASL RB5 simulation."""
+"""Initialize and inspect the DASL RB5 simulation."""
 
 from dasl_rb5_sim.core.run import run_cli
 

@@ -193,7 +193,7 @@ class Regression(unittest.TestCase):
         start = wrists()
         peak = np.zeros(2)
 
-        # Reproduce Example 16 without real-time delays.
+        # Reproduce cartesian_analysis.py without real-time delays.
         for t in np.linspace(0, 2 * np.pi, 401)[1:]:
 
             q = home["leader_positions"].copy()
@@ -417,7 +417,7 @@ class Regression(unittest.TestCase):
 
         s = self.rig()
 
-        # Example 17 demonstration profile.
+        # workspace_diagnostics.py demonstration profile.
         s.backend.settings.range.z_max_mm = 335.0
 
         s.reset()

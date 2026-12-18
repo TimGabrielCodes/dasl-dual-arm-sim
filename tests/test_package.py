@@ -53,9 +53,9 @@ for rig in configurations:
 
 
 legacy_modules = {
-    "21_virtual_leader",
-    "25_four_arms",
-    "27_aligned",
+    "virtual_leader",
+    "four_arms",
+    "aligned",
     "rb5_model",
 }
 

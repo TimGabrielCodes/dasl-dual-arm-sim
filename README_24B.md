@@ -2,7 +2,7 @@
 
 Unzip from the existing dasl-rb5-sim project root using unzip -n. Run the following command on Ubuntu.
 
-    uv run python scripts/24b_simultaneous.py
+    uv run python legacy/simultaneous.py
 
 Both recordings start at frame zero. Episode 65 holds its final position after 57.13 s while episode 66 continues to 65.50 s. The MP4 shows this replay at 4× speed. The script uses the existing rb5_model.py and adjacent rb5-lunchbox-packing/configs/sim.yaml. Run with --check for only the clearance report.
 
