@@ -11,6 +11,8 @@ from __future__ import annotations
 
 from importlib import import_module
 
+from copy import deepcopy
+
 import mujoco as mj
 import numpy as np
 
@@ -156,4 +158,175 @@ class Simulation:
             "leader_positions": np.array(leaders),
             "follower_positions": np.array(followers),
             "follower_endpoints": np.array(endpoints),
+        }
+
+
+    def step(
+        self,
+        leader_targets,
+        clutches=(True, True),
+    ) -> dict:
+        """Advance one kinematic control interval.
+
+        Parameters
+        ----------
+        leader_targets:
+            Desired leader angles in radians, shape (2, 7).
+            Row zero is left and row one is right.
+
+        clutches:
+            Independent left and right clutch states.
+
+        Returns
+        -------
+        A dictionary containing acceptance status,
+        observations and rejection information.
+        """
+
+        targets = np.asarray(leader_targets, dtype=float)
+
+        if targets.shape != (2, 7):
+            raise ValueError("Expected leader targets shaped (2, 7).")
+
+        if not np.isfinite(targets).all():
+            raise ValueError("Leader targets must be finite.")
+
+        if len(clutches) != 2 or not all(
+            isinstance(value, (bool, np.bool_))
+            for value in clutches
+        ):
+            raise ValueError("Expected two Boolean clutch states.")
+
+        # Validate requested leader positions before motion.
+        for k, arm in enumerate(self.arms):
+            ids = np.asarray(arm.leader, dtype=int)
+            limits = self.model.jnt_range[ids]
+            limited = self.model.jnt_limited[ids].astype(bool)
+
+            outside = (
+                (targets[k] < limits[:, 0])
+                | (targets[k] > limits[:, 1])
+            )
+
+            invalid = np.flatnonzero(outside & limited)
+
+            if invalid.size:
+                j = int(invalid[0])
+                name = self.model.joint(int(ids[j])).name
+
+                return {
+                    "accepted": False,
+                    "reason": f"Leader joint limit exceeded: {name}",
+                    "observation": self.observe(),
+                    "minimum_clearance": None,
+                }
+
+        # Existing control channels use degrees internally.
+        target_deg = np.degrees(targets)
+
+        # Preserve the existing 20-degree-per-second rate limit.
+        max_step = 20.0 * self.dt
+
+        candidate_current = self.current + np.clip(
+            target_deg - self.current,
+            -max_step,
+            max_step,
+        )
+
+        # Isolate controller state during candidate evaluation.
+        candidate_arms = deepcopy(self.arms)
+
+        # Create independent candidate simulation data.
+        trial = mj.MjData(self.model)
+        trial.qpos[:] = self.data.qpos
+        trial.time = self.data.time + self.dt
+
+        # Reuse the existing DASL teleoperation implementation.
+        for k, arm in enumerate(candidate_arms):
+            arm.update(
+                self.model,
+                trial,
+                np.deg2rad(candidate_current[k]),
+                bool(clutches[k]),
+            )
+
+        # Validate all 26 candidate joint positions.
+        positions = trial.qpos[self.model.jnt_qposadr]
+        limits = self.model.jnt_range
+
+        if not np.isfinite(positions).all():
+            raise RuntimeError("Non-finite candidate joint positions.")
+
+        outside = (
+            (positions < limits[:, 0])
+            | (positions > limits[:, 1])
+        )
+
+        invalid = np.flatnonzero(
+            outside & self.model.jnt_limited.astype(bool)
+        )
+
+        if invalid.size:
+            joint_id = int(invalid[0])
+            name = self.model.joint(joint_id).name
+
+            angle = np.degrees(positions[joint_id])
+            lower, upper = np.degrees(limits[joint_id])
+
+            return {
+                "accepted": False,
+                "reason": (
+                    f"{name}: requested {angle:.3f} deg, "
+                    f"allowed {lower:.3f} to {upper:.3f} deg"
+                ),
+                "observation": self.observe(),
+                "minimum_clearance": None,
+            }
+
+        # Update all body and endpoint positions.
+        mj.mj_forward(self.model, trial)
+
+        # Evaluate the existing monitored geometry pairs.
+        distances = np.array(
+            [
+                mj.mj_geomDistance(
+                    self.model,
+                    trial,
+                    a,
+                    b,
+                    10.0,
+                    None,
+                )
+                for a, b in self.pairs
+            ]
+        )
+
+        if distances.size == 0 or not np.isfinite(distances).all():
+            raise RuntimeError("Invalid clearance measurement.")
+
+        clearance = float(distances.min())
+
+        if clearance < 0.05:
+            return {
+                "accepted": False,
+                "reason": (
+                    f"Candidate clearance {clearance * 1000:.2f} mm "
+                    "is below 50 mm"
+                ),
+                "observation": self.observe(),
+                "minimum_clearance": clearance,
+            }
+
+        # Commit the validated controller and robot state together.
+        self.arms = candidate_arms
+        self.data = trial
+        self.current = candidate_current
+        self.target = target_deg.copy()
+        self.enabled = list(clutches)
+
+        return {
+            "accepted": True,
+            "reason": None,
+            "observation": self.observe(),
+            "minimum_clearance": clearance,
         }
