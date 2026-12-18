@@ -36,7 +36,7 @@ from dasl_rb5_sim.visualization.viewer import SimulationViewer
 scene = import_module("27_aligned")
 
 # Script 25 provides independent leader-follower channels.
-control = import_module("25_four_arms")
+from dasl_rb5_sim.adapters.rb5_teleop import RB5TeleopAdapter
 
 
 # 2. INITIAL LEADER ARM CONFIGURATIONS
@@ -337,16 +337,12 @@ def get_leader_joint_limits(model, arms, home):
 def main():
 
     # Load Taeuk's existing simulation settings.
-    cfg, _ = scene.v.load_settings(scene.v.REPO / "configs/sim.yaml")
-
-    # Preserve the aligned coordinate mapping
-    # developed and tested in Script 27.
-    cfg.mapping.lock_azimuth = False
-    cfg.mapping.frame_yaw_deg = -90.0
-    cfg.mapping.scale = 1.0
+    # Initialize the default DASL teleoperation backend.
+    backend = RB5TeleopAdapter()
+    backend.describe()
 
     # Use the controller's configured time step.
-    dt = cfg.servo.period_s
+    dt = backend.period
 
     # Create the four-arm environment.
     m, chains, pairs = scene.make_scene()
@@ -377,15 +373,12 @@ def main():
     def restart():
         """Initialize both arms at their starting poses."""
 
-        arms = [
-            control.Channel(
-                m,
-                cfg,
-                side,
-                chains[side],
-            )
-            for side in scene.SIDES
-        ]
+        # Create independent leader-follower channels.
+        arms = backend.create_channels(
+            m,
+            chains,
+            scene.SIDES,
+        )
 
         # Taeuk's clutch implementation requires an
         # initial release followed by two pressed reads.
