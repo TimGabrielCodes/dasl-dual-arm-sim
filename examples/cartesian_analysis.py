@@ -6,91 +6,17 @@ Supports automatic movement and Gradio-controlled experiments.
 from dasl_rb5_sim.core.run import run_cli, current_run
 
 import argparse
-from pathlib import Path
 import time
 
 import matplotlib.pyplot as plt
 import numpy as np
 
-from dasl_rb5_sim import Simulation
+from dasl_rb5_sim.analysis.cartesian import (
+    CartesianSimulation,
+    cartesian_metrics,
+)
 from dasl_rb5_sim.scenes.side_by_side import SideBySide
 from dasl_rb5_sim.visualization.cartesian import plot_cartesian
-
-
-class RecordingSimulation(Simulation):
-    """Record accepted simulation positions for analysis."""
-
-    def __init__(self, **kwargs):
-        self.samples = []
-        self.leader_samples = []
-        self.timestamps = []
-        self.errors = []
-
-        super().__init__(**kwargs)
-
-    def record(self):
-        """Capture endpoint coordinates and verify kinematics."""
-
-        observation = self.observe()
-
-        actual = observation["follower_endpoints"].copy()
-
-        expected = []
-
-        for arm in self.arms:
-
-            # Analytical RB5 forward kinematics.
-            local = arm.robot.tcp(arm.q)[0] / 1000
-
-            # Transform into the workstation world frame.
-            world = self.workstation.to_world(
-                arm.side,
-                local,
-            )
-
-            expected.append(world)
-
-        expected = np.asarray(expected)
-
-        error_mm = np.linalg.norm(
-            actual - expected,
-            axis=1,
-        ) * 1000
-
-        self.errors.append(error_mm)
-        self.samples.append(actual)
-
-        # Record both RB-Y1 wrist centers in world coordinates.
-        # Use the same accepted simulation frame as the followers.
-        leader_positions = np.array([
-            self.data.body(arm.wrist).xpos.copy()
-            for arm in self.arms
-        ])
-
-        self.leader_samples.append(leader_positions)
-        self.timestamps.append(observation["time"])
-
-    def reset(self):
-        """Begin a fresh recording after each reset."""
-
-        super().reset()
-
-        self.samples.clear()
-        self.leader_samples.clear()
-        self.timestamps.clear()
-        self.errors.clear()
-
-        self.record()
-
-    def step(self, *args, **kwargs):
-        """Record only successfully accepted configurations."""
-
-        result = super().step(*args, **kwargs)
-
-        if result["accepted"]:
-            self.record()
-
-        return result
 
 
 def automatic_motion(sim):
@@ -147,6 +73,7 @@ def automatic_motion(sim):
 def analyze(samples, timestamps, errors):
     """Report Cartesian motion statistics."""
 
+    metrics = cartesian_metrics(samples)
     xyz = np.asarray(samples) * 1000
     errors = np.asarray(errors)
 
@@ -158,21 +85,11 @@ def analyze(samples, timestamps, errors):
 
         path = xyz[:, k]
 
-        increments = np.diff(path, axis=0)
+        length = metrics["length_mm"][k]
 
-        length = np.linalg.norm(
-            increments,
-            axis=1,
-        ).sum()
+        displacement = metrics["displacement_mm"][k]
 
-        displacement = np.linalg.norm(
-            path[-1] - path[0]
-        )
-
-        excursion = np.linalg.norm(
-            path - path[0],
-            axis=1,
-        ).max()
+        excursion = metrics["excursion_mm"][k]
 
         print(f"\n===== {name} FOLLOWER =====")
         print("Initial XYZ (mm):", path[0].round(3))
@@ -214,14 +131,23 @@ def main():
         help="Record movement from the Gradio interface.",
     )
 
+    parser.add_argument(
+        "--headless",
+        action="store_true",
+        help="Run without opening graphical windows.",
+    )
+
     args = parser.parse_args()
+
+    if args.manual and args.headless:
+        parser.error("Manual mode requires the viewer")
 
     print("\n===== DASL CARTESIAN MOTION =====")
     print("Mode:", "Gradio" if args.manual else "Automatic")
     print("Hardware commands: NONE")
 
-    with RecordingSimulation(
-        viewer=True,
+    with CartesianSimulation(
+        viewer=not args.headless,
         workstation=SideBySide(),
         workstation_clearance=0.020,
     ) as sim:
@@ -295,7 +221,10 @@ def main():
 
     print("\nResults saved to:", output)
 
-    plt.show()
+    if args.headless:
+        plt.close(fig)
+    else:
+        plt.show()
 
 
 if __name__ == "__main__":
