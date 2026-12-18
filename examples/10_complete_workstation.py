@@ -4,6 +4,8 @@ Displays both RB-Y1 leaders beside the shoulder-mounted
 RB5 followers using deterministic mirrored initialization.
 """
 
+from dasl_rb5_sim.core.run import run_cli
+
 from importlib import import_module
 import time
 
@@ -208,4 +210,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    run_cli(main)

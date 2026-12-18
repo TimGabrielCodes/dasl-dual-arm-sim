@@ -1,5 +1,7 @@
 """Example 02: Move one leader and inspect follower behavior."""
 
+from dasl_rb5_sim.core.run import run_cli
+
 import numpy as np
 
 from dasl_rb5_sim.core.engine import Simulation
@@ -93,4 +95,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    run_cli(main)

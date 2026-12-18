@@ -1,5 +1,7 @@
 """DASL-RB5-Sim mirrored ready pose experiment."""
 
+from dasl_rb5_sim.core.run import run_cli
+
 from importlib import import_module
 import time
 
@@ -241,4 +243,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    run_cli(main)

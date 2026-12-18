@@ -15,3 +15,6 @@ dependencies = [
 visualization = [
     "matplotlib>=3.11.2",
 ]
+recording = [
+    "imageio-ffmpeg>=0.8.2",
+]

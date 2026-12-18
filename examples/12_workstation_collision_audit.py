@@ -4,6 +4,8 @@ This diagnostic does not modify the simulation engine.
 All measurements are performed in simulation.
 """
 
+from dasl_rb5_sim.core.run import run_cli
+
 import mujoco as mj
 import numpy as np
 
@@ -152,4 +154,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    run_cli(main)

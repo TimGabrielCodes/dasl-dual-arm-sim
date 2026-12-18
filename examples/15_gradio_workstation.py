@@ -1,5 +1,7 @@
 """Interactive DASL RB5 workstation with virtual leaders."""
 
+from dasl_rb5_sim.core.run import run_cli
+
 from dasl_rb5_sim import Simulation
 from dasl_rb5_sim.scenes.side_by_side import SideBySide
 from dasl_rb5_sim.interfaces.workstation_gradio import GradioInterface
@@ -26,6 +28,6 @@ def main():
 
 if __name__ == "__main__":
     try:
-        main()
+        run_cli(main)
     except KeyboardInterrupt:
         print("Simulation interrupted.")

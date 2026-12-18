@@ -4,6 +4,8 @@ Author: Timothy Zinwota
 Project: Dasl-RB5-Sim
 """
 
+from dasl_rb5_sim.core.run import run_cli
+
 import time
 
 import numpy as np
@@ -79,6 +81,6 @@ def main():
 
 if __name__ == "__main__":
     try:
-        main()
+        run_cli(main)
     except KeyboardInterrupt:
         print("Simulation interrupted by user.")

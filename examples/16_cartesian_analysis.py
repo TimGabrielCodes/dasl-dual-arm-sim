@@ -3,6 +3,8 @@
 Supports automatic movement and Gradio-controlled experiments.
 """
 
+from dasl_rb5_sim.core.run import run_cli, current_run
+
 import argparse
 from pathlib import Path
 import time
@@ -246,9 +248,7 @@ def main():
     analyze(samples, timestamps, errors)
 
     # Preserve each experiment separately.
-    output = Path("outputs/cartesian") / time.strftime(
-        "%Y%m%d-%H%M%S"
-    )
+    output = current_run().directory / "trajectories"
 
     output.mkdir(parents=True, exist_ok=True)
 
@@ -299,4 +299,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    run_cli(main)

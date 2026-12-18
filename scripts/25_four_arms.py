@@ -172,6 +172,24 @@ class Channel:
         goal = self.hand.update(angles, v.handle(pressed, 500))
         p, r = self.robot.tcp(self.q)
         step = self.plan.step(goal, np.r_[p, zyx_from_rot(r)], self.q)
+
+        # Preserve the original teleoperation planner diagnostics.
+        self.planner_flags = dict(step.flags)
+
+        # Local RB5 Cartesian coordinates in millimeters.
+        self.requested_tcp_mm = np.asarray(
+            goal, dtype=float
+        ).copy()
+
+        self.planned_tcp_mm = np.asarray(
+            step.target, dtype=float
+        ).copy()
+
+        # Preserve the workspace-constrained request separately.
+        self.workspace_tcp_mm = self.plan.cyl.clamp(
+            self.requested_tcp_mm
+        ).copy()
+
         if step.stop:
             raise RuntimeError(f"{self.side} planner stopped: {step.stop}")
         # Integrate the planned local displacement using Taeuk's Jacobian.

@@ -4,6 +4,8 @@ Demonstrates how engineers can record and visualize
 simulated RB5 endpoint trajectories.
 """
 
+from dasl_rb5_sim.core.run import run_cli, current_run
+
 from pathlib import Path
 import time
 
@@ -110,7 +112,7 @@ def main():
     print(f"Right maximum displacement: {displacements[1]:.3f} mm")
 
     # Create the output directory.
-    output = Path("outputs/trajectories")
+    output = (current_run().directory / "trajectories")
     output.mkdir(parents=True, exist_ok=True)
 
     # Preserve the original three-dimensional measurements.
@@ -136,4 +138,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    run_cli(main)

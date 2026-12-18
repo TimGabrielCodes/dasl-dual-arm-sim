@@ -1,5 +1,7 @@
 """Validate workstation clearance rejection and recovery."""
 
+from dasl_rb5_sim.core.run import run_cli
+
 from unittest.mock import patch
 
 import numpy as np
@@ -123,4 +125,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    run_cli(main)
