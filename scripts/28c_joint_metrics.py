@@ -15,17 +15,19 @@ Simulation only.
 No physical robot connections or hardware commands.
 """
 
+import time
 from collections import deque
+from copy import deepcopy
 from importlib import import_module
 from queue import SimpleQueue
-import time
 
-from dasl_sim.interfaces.gradio import panel
 import mujoco as mj
-from dasl_sim.core.state import SimulationState
-from dasl_sim.visualization.viewer import SimulationViewer
 import numpy as np
 
+from dasl_sim.core.soft_limits import MotionRejected, find_safe_step
+from dasl_sim.core.state import SimulationState
+from dasl_sim.interfaces.gradio import panel
+from dasl_sim.visualization.viewer import SimulationViewer
 
 # 1. REUSE OUR EXISTING ROBOTICS IMPLEMENTATION
 
@@ -258,10 +260,40 @@ def measure(m, d, arms, pairs, dist, origin, lowest):
     )
 
 
-
-
 # 4. INITIALIZE THE SIMULATION
 
+
+class RejectedPose(ValueError):
+    """A candidate pose that must not reach the followers."""
+
+
+def check_joint_limits(model, data):
+    """Report the first joint exceeding its MuJoCo limits."""
+    ids = np.flatnonzero(model.jnt_limited.astype(bool))
+    positions = data.qpos[model.jnt_qposadr[ids]]
+    bounds = model.jnt_range[ids]
+
+    bad = (
+        ~np.isfinite(positions)
+        | (positions < bounds[:, 0] - 1e-9)
+        | (positions > bounds[:, 1] + 1e-9)
+    )
+
+    if not np.any(bad):
+        return
+
+    index = int(np.flatnonzero(bad)[0])
+    joint_id = int(ids[index])
+
+    name = mj.mj_id2name(model, mj.mjtObj.mjOBJ_JOINT, joint_id) or f"joint {joint_id}"
+
+    angle = float(np.degrees(positions[index]))
+    lower, upper = np.degrees(bounds[index])
+
+    raise RejectedPose(
+        f"Joint limit | {name}: requested {angle:+.2f}°; "
+        f"allowed {lower:+.2f}° to {upper:+.2f}°"
+    )
 
 
 def get_leader_joint_limits(model, arms, home):
@@ -276,9 +308,7 @@ def get_leader_joint_limits(model, arms, home):
         joint_ids = np.asarray(arm.leader, dtype=int)
 
         if joint_ids.shape != (7,):
-            raise ValueError(
-                f"Expected 7 leader joints, got {joint_ids.shape}"
-            )
+            raise ValueError(f"Expected 7 leader joints, got {joint_ids.shape}")
 
         if not np.all(model.jnt_limited[joint_ids]):
             raise ValueError("A leader joint has no finite model limit")
@@ -298,16 +328,13 @@ def get_leader_joint_limits(model, arms, home):
     if limits.shape != (2, 7, 2):
         raise ValueError(f"Unexpected limit shape: {limits.shape}")
 
-    if np.any(home < limits[:, :, 0]) or np.any(
-        home > limits[:, :, 1]
-    ):
+    if np.any(home < limits[:, :, 0]) or np.any(home > limits[:, :, 1]):
         raise ValueError("A leader home position is outside model limits")
 
     return limits
 
 
 def main():
-
 
     # Load Taeuk's existing simulation settings.
     cfg, _ = scene.v.load_settings(scene.v.REPO / "configs/sim.yaml")
@@ -340,7 +367,6 @@ def main():
     # ========================================================
     # 5. CREATE OR RESET BOTH CONTROL CHANNELS
     # ========================================================
-
 
     # Store the reference positions for displacement.
     origin = None
@@ -389,6 +415,7 @@ def main():
         )
 
     arms, current, target, enabled, stopped = restart()
+    blocked = False
 
     shown.qpos[:] = trial.qpos
 
@@ -460,7 +487,6 @@ def main():
             show_left_ui=True,
             show_right_ui=True,
         ) as viewer:
-
             while viewer.is_running():
                 start = time.monotonic()
 
@@ -469,7 +495,6 @@ def main():
                 # --------------------------------------------
 
                 for msg in state.drain_commands():
-
                     # A None message represents a reset.
                     if msg is None:
                         (
@@ -479,10 +504,16 @@ def main():
                             enabled,
                             stopped,
                         ) = restart()
+                        blocked = False
+
+                        with viewer.lock():
+                            shown.qpos[:] = trial.qpos
+                            mj.mj_forward(m, shown)
 
                     elif not stopped:
                         # First two values are clutch states.
                         enabled = list(msg[:2])
+                        blocked = False
 
                         # Convert the remaining fourteen
                         # values into two seven-joint arrays.
@@ -495,70 +526,112 @@ def main():
                 # Calculate the next candidate pose.
                 # --------------------------------------------
 
-                if not stopped:
+                if not stopped and not blocked:
                     try:
-                        # Gradually approach the requested
-                        # slider angles at a maximum of
-                        # 20 degrees per second per joint.
-                        #
-                        # This prevents immediate jumps when
-                        # a slider is moved a large distance.
-                        current += np.clip(
+                        # Move at most 20 degrees per second.
+                        requested_step = np.clip(
                             target - current,
                             -20 * dt,
                             20 * dt,
                         )
 
-                        # Update the two leaders independently.
-                        for k, arm in enumerate(arms):
-                            arm.update(
-                                m,
-                                trial,
-                                np.deg2rad(current[k]),
-                                enabled[k],
-                            )
+                        # Save the accepted MuJoCo pose. Every
+                        # candidate starts from this same pose.
+                        accepted_qpos = shown.qpos.copy()
 
-                        # ------------------------------------
-                        # Check all simulated joint limits.
-                        # ------------------------------------
+                        def evaluate(fraction):
+                            """Evaluate motion without changing live state."""
+                            candidate_arms = deepcopy(arms)
+                            candidate_current = current + fraction * requested_step
 
-                        q = trial.qpos[m.jnt_qposadr]
+                            trial.qpos[:] = accepted_qpos
 
-                        outside = (q < m.jnt_range[:, 0]) | (q > m.jnt_range[:, 1])
-
-                        if not np.isfinite(q).all() or np.any(
-                            outside & m.jnt_limited.astype(bool)
-                        ):
-                            raise ValueError("Joint range exceeded.")
-
-                        # Update all body and site positions.
-                        mj.mj_forward(m, trial)
-
-                        # ------------------------------------
-                        # Check RB5 inter-arm clearance.
-                        # ------------------------------------
-
-                        dist = (
-                            np.array(
-                                [
-                                    mj.mj_geomDistance(
+                            # Fraction zero represents the already
+                            # accepted configuration, not another
+                            # planner step.
+                            if fraction > 0.0:
+                                for k, arm in enumerate(candidate_arms):
+                                    arm.update(
                                         m,
                                         trial,
-                                        a,
-                                        b,
-                                        10.0,
-                                        None,
+                                        np.deg2rad(candidate_current[k]),
+                                        enabled[k],
                                     )
-                                    for a, b in pairs
-                                ]
+
+                            try:
+                                check_joint_limits(m, trial)
+                            except RejectedPose as error:
+                                raise MotionRejected(str(error)) from error
+
+                            mj.mj_forward(m, trial)
+
+                            candidate_dist = (
+                                np.array(
+                                    [
+                                        mj.mj_geomDistance(m, trial, a, b, 10.0, None)
+                                        for a, b in pairs
+                                    ],
+                                    dtype=float,
+                                )
+                                * 1000
                             )
-                            * 1000
+
+                            if not np.isfinite(candidate_dist).all():
+                                raise ValueError("Non-finite clearance measurement")
+
+                            if candidate_dist.min() < 50.0:
+                                raise MotionRejected(
+                                    f"RB5 clearance "
+                                    f"{candidate_dist.min():.2f} mm; "
+                                    "minimum 50.00 mm"
+                                )
+
+                            # Return an independent pose snapshot.
+                            return (
+                                candidate_arms,
+                                candidate_current,
+                                trial.qpos.copy(),
+                                candidate_dist.copy(),
+                            )
+
+                        result = find_safe_step(
+                            evaluate,
+                            iterations=12,
                         )
 
-                        # Stop the simulation if any monitored
-                        # pair violates the clearance threshold.
-                        if not np.isfinite(dist).all() or dist.min() < 50.0:
-                            raise ValueError("RB5 clearance below 50 mm.")
+                        limit_warning = result.warning
+
+                        if result.fraction == 0.0 and result.limited:
+                            raise RejectedPose(limit_warning or "No safe movement")
+
+                        (
+                            candidate_arms,
+                            candidate_current,
+                            candidate_qpos,
+                            dist,
+                        ) = result.candidate
+
+                        # Restore the accepted candidate, not the
+                        # last trial evaluated by binary search.
+                        trial.qpos[:] = candidate_qpos
+                        mj.mj_forward(m, trial)
+
+                        if result.limited:
+                            # Hold at the validated boundary until
+                            # another operator command arrives.
+                            blocked = True
+                            target = candidate_current.copy()
+
+                    except RejectedPose as error:
+                        # Discard the candidate and wait for a new
+                        # slider command. Both followers hold.
+                        blocked = True
+                        target = current.copy()
+
+                        state.set_status(
+                            f"REJECTED | {error} | Followers holding. Adjust slider."
+                        )
+                        print(state.get_status())
 
                     except (
                         ValueError,
@@ -579,6 +652,10 @@ def main():
                         # ------------------------------------
                         # Accept the validated configuration.
                         # ------------------------------------
+
+                        # Commit only a fully validated pose.
+                        arms = candidate_arms
+                        current = candidate_current
 
                         # Record the leader wrist positions
                         # and the corresponding RB5 endpoints.
@@ -622,6 +699,13 @@ def main():
                             "No hardware commands"
                         )
 
+                        if limit_warning is not None:
+                            state.set_status(
+                                f"LIMIT | {limit_warning} | "
+                                "At validated boundary. Adjust slider."
+                            )
+                            print(state.get_status())
+
                 # Refresh the MuJoCo viewer.
                 # Refresh visualization independently
                 # of the robot controller.
@@ -660,15 +744,17 @@ def main():
                             float(dist.min()),
                         )
 
-                        state.set_details(measure(
-                            m,
-                            shown,
-                            arms,
-                            pairs,
-                            dist,
-                            origin,
-                            lowest,
-                        ))
+                        state.set_details(
+                            measure(
+                                m,
+                                shown,
+                                arms,
+                                pairs,
+                                dist,
+                                origin,
+                                lowest,
+                            )
+                        )
 
                     # Joint labels can be toggled independently
                     # of endpoint markers and movement trails.
@@ -747,4 +833,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("Simulation interrupted by user.")

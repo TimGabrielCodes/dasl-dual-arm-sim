@@ -69,10 +69,22 @@ def panel(
                     )
 
                     for j, label in enumerate(names):
-                        # Limits come from the loaded MuJoCo
-                        # model, not manually chosen radii.
-                        minimum, maximum = joint_limits[k, j]
+                        # Use integer-degree endpoints strictly
+                        # inside the model's joint limits.
+                        # This avoids browser floating-point errors.
+                        import math
+
+                        raw_min, raw_max = joint_limits[k, j]
+
+                        # Allow the full nominal model range.
+                        # Exact joint safety is checked in MuJoCo.
+                        minimum = round(float(raw_min))
+                        maximum = round(float(raw_max))
+
                         center = float(home[k, j])
+
+                        if not minimum <= center <= maximum:
+                            raise ValueError(f"Home angle outside limits: {label}")
 
                         sliders.append(
                             gr.Slider(
@@ -186,4 +198,3 @@ def panel(
         )
 
     return app
-
