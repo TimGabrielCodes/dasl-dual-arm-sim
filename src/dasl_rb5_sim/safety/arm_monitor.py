@@ -5,7 +5,7 @@ import numpy as np
 
 
 class ArmMonitor:
-    """Monitor nonadjacent RB5 geometries."""
+    """Monitor nonadjacent RB5 links and custom collision rules."""
 
     def __init__(self, model, extra=None):
 
@@ -18,7 +18,7 @@ class ArmMonitor:
         self.ids = {}
         self.pairs = []
 
-        # Resolve all geometry IDs once during initialization.
+        # Resolve geometry IDs once during initialization.
         for side in ("left", "right"):
 
             mount = f"{side}_mount"
@@ -27,6 +27,7 @@ class ArmMonitor:
 
             names = [mount]
 
+            # Register the six moving links of each RB5.
             for i in range(1, 7):
 
                 name = f"{side}_link{i}"
@@ -39,8 +40,8 @@ class ArmMonitor:
 
                 names.append(name)
 
-            # Adjacent links share mechanical joints.
-            # Include the fixed mounting base.
+            # Adjacent links share a joint.
+            # Monitor nonadjacent pairs, including the fixed mount.
             for i, name in enumerate(names):
 
                 self.pairs.extend(
@@ -49,7 +50,7 @@ class ArmMonitor:
                 )
 
     def violation(self, data):
-        """Return a rejection reason or None."""
+        """Return a rejection message or None."""
 
         def distance(a, b):
             """Signed separation in meters, capped at 10 m."""
@@ -70,18 +71,19 @@ class ArmMonitor:
 
             return d
 
-        # Always enforce the built-in self-collision checks.
+        # Default RB5 self-collision monitoring.
         for a, b in self.pairs:
 
             d = distance(a, b)
 
             if d <= 0:
+
                 return (
                     f"RB5 self-contact: {a} / {b} "
                     f"({1000*d:.2f} mm)"
                 )
 
-        # Researchers can introduce additional clearance rules.
+        # Apply additional researcher-defined rules.
         if self.extra is not None:
 
             reason = self.extra(distance)

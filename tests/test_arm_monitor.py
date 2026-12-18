@@ -1,4 +1,4 @@
-"""Regression tests for RB5 self-collision monitoring."""
+"""Regression tests for RB5 collision monitoring."""
 
 import unittest
 from unittest.mock import patch
@@ -13,7 +13,7 @@ from dasl_rb5_sim.scenes.side_by_side import SideBySide
 class CollisionTests(unittest.TestCase):
 
     def test_folded_elbows(self):
-        """Detect actual geometric interference on both arms."""
+        """Detect actual mesh penetration on both arms."""
 
         with Simulation(workstation=SideBySide()) as sim:
 
@@ -27,7 +27,7 @@ class CollisionTests(unittest.TestCase):
                 ("right", 165),
             ):
 
-                # Use independent trial data.
+                # Create an independent test configuration.
                 trial = mj.MjData(sim.model)
 
                 trial.qpos[:] = sim.data.qpos
@@ -46,7 +46,7 @@ class CollisionTests(unittest.TestCase):
                 )
 
     def test_extra_rule(self):
-        """Verify that research-specific restrictions are applied."""
+        """Verify custom clearance requirements."""
 
         def rule(distance):
 
@@ -54,21 +54,19 @@ class CollisionTests(unittest.TestCase):
                 "left_link2",
                 "left_link4",
             ) < 0.3:
-
                 return "Elbow margin"
 
         with self.assertRaisesRegex(
             ValueError,
             "Elbow margin",
         ):
-
             Simulation(
                 workstation=SideBySide(),
                 collision_monitor=rule,
             )
 
     def test_rollback(self):
-        """Verify rejection, state preservation and recovery."""
+        """Reject a movement without corrupting state."""
 
         with Simulation(
             collision_monitor=lambda distance: None,
