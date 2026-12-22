@@ -298,3 +298,53 @@ The project has investigated hard/soft joint limits, inter-arm clearance, workst
 - **Taeuk:** upstream/reference RB5 work and assets, subject to verification of exact files and license.
 - **DASL RB5 simulation development:** dual-arm simulation, diagnostics, reusable tooling, leader-to-simulation integration, and tests developed in this project.
 
+## Live dual-RB5 digital twin
+
+Real-time visualization of both physical RB5-850 follower arms
+using measured encoder positions from their CB06 controllers.
+
+### Capabilities
+
+- Independent connections to both CB06 controllers.
+- Live visualization of all 12 follower joints.
+- Approximately 50 Hz telemetry reception.
+- Support for Real and Simulation controller modes.
+- Last valid pose retained during telemetry failures.
+- Read-only operation without physical movement commands.
+- Calibrated workstation with connector-down mounting.
+
+### Physical workstation dimensions
+
+| Parameter | Measurement |
+|---|---:|
+| Table height | 32 in / 812.8 mm |
+| Table width | 40 in / 1016 mm |
+| Table depth | 51 in / 1295.4 mm |
+| RB5 mounting height | 64 in / 1625.6 mm |
+| RB5 mounting-face separation | 9.3 in / 236.22 mm |
+| Vertical support height | 29 in / 736.6 mm |
+| Vertical support spacing | 4.4 in / 111.76 mm |
+| Mounting plate | 6 x 6 x 0.5 in |
+
+### Implementation
+
+- Calibrated scene: `src/dasl_rb5_sim/scenes/dasl_workstation.py`
+- Dual follower viewer: `examples/dual_physical_viewer.py`
+- Calibrated digital twin: `examples/dasl_digital_twin.py`
+
+### Controller addresses
+
+| Device | IP |
+|---|---|
+| Left RB5 | 10.0.2.6 |
+| Right RB5 | 10.0.2.7 |
+
+### Running the digital twin
+
+    PYTHONPATH=src uv run --no-sync python examples/dasl_digital_twin.py
+
+Press Ctrl+C to exit.
+
+Some extrusion and leader station dimensions remain estimated.
+The digital twin is read-only and has not been validated as a
+physical collision-prevention system.
