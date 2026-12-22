@@ -1,0 +1,6 @@
+[submodule "rb5-lunchbox-packing"]
+	path = external/rb5-lunchbox-packing
+	url = https://github.com/sunuk00/rb5-lunchbox-packing.git
+[submodule "rbpodo_ros2"]
+	path = external/rbpodo_ros2
+	url = https://github.com/RainbowRobotics/rbpodo_ros2.git

@@ -1,12 +1,47 @@
 [project]
-name = "dasl-dual-arm-sim"
+name = "dasl-rb5-sim"
 version = "0.1.0"
 requires-python = ">=3.12"
 dependencies = [
+    "dynamixel-sdk>=4.1.0",
     "gradio>=6,<7",
     "huggingface-hub>=2.7.0",
     "mujoco>=4.2.0",
     "numpy==2.2.6",
     "pyarrow>=26.0.1",
     "pyyaml==6.0.3",
+    "rbpodo>=0.16.14",
+]
+
+[project.optional-dependencies]
+visualization = [
+    "matplotlib>=3.11.2",
+]
+recording = [
+    "imageio-ffmpeg>=0.8.2",
+]
+hardware = [
+    "dynamixel-sdk==4.1.0",
+]
+optimization = [
+    "scipy>=1.18.1",
+]
+
+[build-system]
+requires = ["uv_build>=0.9,<1"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+norecursedirs = [
+    ".git",
+    ".venv",
+    "external",
+    "recordings",
+    "data",
 ]
