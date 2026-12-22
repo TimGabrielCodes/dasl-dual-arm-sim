@@ -3,6 +3,7 @@ name = "dasl-rb5-sim"
 version = "0.1.0"
 requires-python = ">=3.12"
 dependencies = [
+    "dynamixel-sdk>=4.1.0",
     "gradio>=6,<7",
     "huggingface-hub>=2.7.0",
     "mujoco>=4.2.0",
@@ -29,3 +30,8 @@ optimization = [
 [build-system]
 requires = ["uv_build>=0.9,<1"]
 build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]

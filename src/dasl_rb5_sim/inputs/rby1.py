@@ -201,14 +201,43 @@ def drive(sim, read):
 
     print("Release both handles and hold still until READY.")
 
+    from .leader_hardware import LeaderStaleError, LeaderTimeoutError
+
     ready = False
     held = False
+    stale = False
 
     while sim.is_running():
 
         start = time.monotonic()
 
-        q, buttons = read()
+        try:
+            q, buttons = read()
+
+        except LeaderStaleError as exc:
+            # Freeze the simulated followers on stale input.
+            if not stale:
+                print(f"HELD | {exc} | Release both buttons.")
+
+            stale = True
+            held = True
+            ready = False
+
+            # Keep the viewer responsive.
+            sim.render()
+
+            time.sleep(
+                max(0.0, sim.dt - (time.monotonic() - start))
+            )
+
+            continue
+
+        except LeaderTimeoutError as exc:
+            # Stop the session on a communication timeout.
+            print(f"STOP | {exc}")
+            return
+
+        stale = False
 
         if time.monotonic() - start > 0.1:
             raise TimeoutError("Stale leader frame")
