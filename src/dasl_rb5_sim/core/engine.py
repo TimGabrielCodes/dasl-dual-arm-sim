@@ -17,6 +17,11 @@ import numpy as np
 
 from dasl_rb5_sim.adapters.rb5_teleop import RB5TeleopAdapter
 
+from dasl_rb5_sim.core.soft_limits import (
+    MotionRejected,
+    find_safe_step,
+)
+
 
 class Simulation:
     """Manage the DASL four-arm simulation environment."""
@@ -89,6 +94,8 @@ class Simulation:
 
         # Initialize both independent control channels.
         self.episode = 0
+        # Opt-in simulation-only partial motion.
+        self.partial_motion = False
         self.reset()
 
     def _attach_planners(self, arms):
@@ -261,6 +268,193 @@ class Simulation:
             reanchor=True,
         )
 
+
+    def _evaluate_candidate(
+        self,
+        candidate_current,
+        clutches,
+        *,
+        reanchor=False,
+    ):
+        """Evaluate a candidate without committing simulation state.
+
+        Returns:
+            candidate_arms, trial, clearance, reason
+
+        A rejected candidate must not modify the accepted
+        controller or MuJoCo state.
+        """
+
+        # Construct isolated controller channels.
+        if reanchor:
+            candidate_arms = self.backend.recovery_channels(
+                self.model,
+                self.chains,
+                self.arms,
+                self.observe()["leader_positions"],
+                self.enabled,
+            )
+            self._attach_planners(candidate_arms)
+        else:
+            candidate_arms = deepcopy(self.arms)
+
+        # Construct isolated MuJoCo data.
+        trial = mj.MjData(self.model)
+        trial.qpos[:] = self.data.qpos
+        trial.time = self.data.time + self.dt
+
+        # Apply the candidate leader motion.
+        for k, arm in enumerate(candidate_arms):
+            arm.update(
+                self.model,
+                trial,
+                np.deg2rad(candidate_current[k]),
+                bool(clutches[k]),
+            )
+
+        # Validate all model joint positions.
+        positions = trial.qpos[self.model.jnt_qposadr]
+        limits = self.model.jnt_range
+
+        if not np.isfinite(positions).all():
+            raise RuntimeError(
+                "Non-finite candidate joint positions."
+            )
+
+        outside = (
+            (positions < limits[:, 0])
+            | (positions > limits[:, 1])
+        )
+
+        invalid = np.flatnonzero(
+            outside & self.model.jnt_limited.astype(bool)
+        )
+
+        if invalid.size:
+            joint_id = int(invalid[0])
+            name = self.model.joint(joint_id).name
+
+            angle = np.degrees(positions[joint_id])
+            lower, upper = np.degrees(limits[joint_id])
+
+            reason = (
+                f"{name}: requested {angle:.3f} deg, "
+                f"allowed {lower:.3f} to {upper:.3f} deg"
+            )
+
+            return None, None, None, reason
+
+        # Update body and geometry positions.
+        mj.mj_forward(self.model, trial)
+
+        # Preserve optional kinematics verification.
+        if self.backend.kinematics_factory is not None:
+            for arm in candidate_arms:
+                arm.verify(trial)
+
+        # Validate inter-arm clearance.
+        distances = np.array([
+            mj.mj_geomDistance(
+                self.model,
+                trial,
+                a,
+                b,
+                10.0,
+                None,
+            )
+            for a, b in self.pairs
+        ])
+
+        if (
+            distances.size == 0
+            or not np.isfinite(distances).all()
+        ):
+            raise RuntimeError(
+                "Invalid clearance measurement."
+            )
+
+        clearance = float(distances.min())
+
+        # Preserve the existing 50 mm requirement.
+        if clearance < 0.05:
+            reason = (
+                f"Candidate clearance "
+                f"{clearance * 1000:.2f} mm "
+                "is below 50 mm"
+            )
+
+            return None, None, clearance, reason
+
+        # Preserve workstation collision monitoring.
+        if self.workstation_monitor is not None:
+            reason = self.workstation_monitor.violation(
+                trial
+            )
+
+            if reason is not None:
+                return None, None, clearance, reason
+
+        # Preserve RB5 self-collision monitoring and
+        # optional custom collision rules.
+        reason = self.arm_monitor.violation(trial)
+
+        if reason is not None:
+            return None, None, clearance, reason
+
+        # Return an isolated, validated candidate.
+        return candidate_arms, trial, clearance, None
+
+
+    def _find_partial_candidate(
+        self,
+        candidate_current,
+        clutches,
+        *,
+        reanchor=False,
+    ):
+        """Search for a validated fraction of the requested motion.
+
+        Evaluations use isolated controller and MuJoCo states.
+        Zero progress is treated as a hold, never a commit.
+        """
+        start = self.current.copy()
+        delta = candidate_current - start
+
+        def evaluate(fraction):
+            proposed = start + fraction * delta
+
+            arms, trial, clearance, reason = (
+                self._evaluate_candidate(
+                    proposed,
+                    clutches,
+                    reanchor=reanchor,
+                )
+            )
+
+            if reason is not None:
+                raise MotionRejected(reason)
+
+            return proposed, arms, trial, clearance
+
+        result = find_safe_step(evaluate)
+
+        if result.fraction == 0.0:
+            return None, result.warning
+
+        proposed, arms, trial, clearance = result.candidate
+
+        return (
+            (
+                proposed,
+                arms,
+                trial,
+                clearance,
+                result.fraction,
+            ),
+            result.warning,
+        )
+
+
     def step(
         self,
         leader_targets,
@@ -334,130 +528,48 @@ class Simulation:
             max_step,
         )
 
-        # Isolate controller state during candidate evaluation.
-        if reanchor:
 
-            # Build fresh candidate controllers without
-            # modifying the accepted simulation state.
-            candidate_arms = self.backend.recovery_channels(
-                self.model,
-                self.chains,
-                self.arms,
-                self.observe()["leader_positions"],
-                self.enabled,
+
+        candidate_arms, trial, clearance, reason = (
+            self._evaluate_candidate(
+                candidate_current,
+                clutches,
+                reanchor=reanchor,
             )
-
-            self._attach_planners(candidate_arms)
-        else:
-            candidate_arms = deepcopy(self.arms)
-
-        # Create independent candidate simulation data.
-        trial = mj.MjData(self.model)
-        trial.qpos[:] = self.data.qpos
-        trial.time = self.data.time + self.dt
-
-        # Reuse the existing DASL teleoperation implementation.
-        for k, arm in enumerate(candidate_arms):
-            arm.update(
-                self.model,
-                trial,
-                np.deg2rad(candidate_current[k]),
-                bool(clutches[k]),
-            )
-
-        # Validate all 26 candidate joint positions.
-        positions = trial.qpos[self.model.jnt_qposadr]
-        limits = self.model.jnt_range
-
-        if not np.isfinite(positions).all():
-            raise RuntimeError("Non-finite candidate joint positions.")
-
-        outside = (
-            (positions < limits[:, 0])
-            | (positions > limits[:, 1])
         )
 
-        invalid = np.flatnonzero(
-            outside & self.model.jnt_limited.astype(bool)
-        )
+        fraction = 1.0
+        warning = None
 
-        if invalid.size:
-            joint_id = int(invalid[0])
-            name = self.model.joint(joint_id).name
+        # Attempt a smaller validated motion only when enabled.
+        if reason is not None and self.partial_motion:
+            partial, warning = self._find_partial_candidate(
+                candidate_current,
+                clutches,
+                reanchor=reanchor,
+            )
 
-            angle = np.degrees(positions[joint_id])
-            lower, upper = np.degrees(limits[joint_id])
-
-            return {
-                "accepted": False,
-                "reason": (
-                    f"{name}: requested {angle:.3f} deg, "
-                    f"allowed {lower:.3f} to {upper:.3f} deg"
-                ),
-                "observation": self.observe(),
-                "minimum_clearance": None,
-            }
-
-        # Update all body and endpoint positions.
-        mj.mj_forward(self.model, trial)
-        if self.backend.kinematics_factory is not None:
-            for arm in candidate_arms:
-                arm.verify(trial)
-
-        # Evaluate the existing monitored geometry pairs.
-        distances = np.array(
-            [
-                mj.mj_geomDistance(
-                    self.model,
+            if partial is not None:
+                (
+                    candidate_current,
+                    candidate_arms,
                     trial,
-                    a,
-                    b,
-                    10.0,
-                    None,
-                )
-                for a, b in self.pairs
-            ]
-        )
+                    clearance,
+                    fraction,
+                ) = partial
 
-        if distances.size == 0 or not np.isfinite(distances).all():
-            raise RuntimeError("Invalid clearance measurement.")
-
-        clearance = float(distances.min())
-
-        if clearance < 0.05:
-            return {
-                "accepted": False,
-                "reason": (
-                    f"Candidate clearance {clearance * 1000:.2f} mm "
-                    "is below 50 mm"
-                ),
-                "observation": self.observe(),
-                "minimum_clearance": clearance,
-            }
-
-        # Check all moving RB5 links against the workstation.
-        if self.workstation_monitor is not None:
-            reason = self.workstation_monitor.violation(trial)
-
-            if reason is not None:
-                return {
-                    "accepted": False,
-                    "reason": reason,
-                    "observation": self.observe(),
-                    "minimum_clearance": clearance,
-                }
-
-        # Commit the validated controller and robot state together.
-        reason = self.arm_monitor.violation(trial)
-
-        if reason is not None:
+        # No safe candidate was found.
+        if candidate_arms is None:
             return {
                 "accepted": False,
                 "reason": reason,
                 "observation": self.observe(),
                 "minimum_clearance": clearance,
+                "motion_fraction": 0.0,
+                "limited": False,
             }
 
+        # Commit only the validated candidate.
         self.arms = candidate_arms
         self.data = trial
         self.current = candidate_current
@@ -469,4 +581,9 @@ class Simulation:
             "reason": None,
             "observation": self.observe(),
             "minimum_clearance": clearance,
+            "motion_fraction": fraction,
+            "limited": fraction < 1.0,
+            "limit_reason": (
+                warning if fraction < 1.0 else None
+            ),
         }

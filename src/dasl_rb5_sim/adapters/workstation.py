@@ -54,9 +54,11 @@ class WorkstationAdapter(RB5TeleopAdapter):
 
         self.workstation = workstation
 
-        # Preserve the original configured pose.
+        # Change simulation initialization only. Recovery still seeds each
+        # new channel from its last accepted pose, without a second twist.
         original = np.asarray(
-            self.settings.ready_pose.joints_deg,
+            getattr(workstation, "simulation_left_ready_deg",
+                    self.settings.ready_pose.joints_deg),
             dtype=float,
         )
 

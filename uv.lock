@@ -292,6 +292,7 @@ dependencies = [
     { name = "numpy" },
     { name = "pyarrow" },
     { name = "pyyaml" },
+    { name = "rbpodo" },
 ]
 
 [package.optional-dependencies]
@@ -319,6 +320,7 @@ requires-dist = [
     { name = "numpy", specifier = "==2.2.6" },
     { name = "pyarrow", specifier = ">=26.0.1" },
     { name = "pyyaml", specifier = "==6.0.3" },
+    { name = "rbpodo", specifier = ">=0.16.14" },
     { name = "scipy", marker = "extra == 'optimization'", specifier = ">=1.18.1" },
 ]
 provides-extras = ["visualization", "recording", "hardware", "optimization"]
@@ -1447,6 +1449,15 @@ wheels = [
 ]
 
 [[package]]
+name = "pybind11"
+version = "3.1.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/76/f3/95b0f40b31df41dbfe6bb0857419c9442c15839cbac4796f1c26ae0b6081/pybind11-3.1.0.tar.gz", hash = "sha256:a1cc06b524ab3edca51f8ad3895f9c4fa20b8b19283173dff4ae781449dc9639", size = 603746, upload-time = "2026-08-06T23:33:00.675Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/33/fd/8762f7ee3e4e4be6d1d846cffb4916dd9bb02b2f800d3603718a0efe494c/pybind11-3.1.0-py3-none-any.whl", hash = "sha256:b8488090f8acffbcb6b5d6a85571a6827a0a2981ffb75e5a0b27b87c4a6b7dd0", size = 319402, upload-time = "2026-08-06T23:32:59.047Z" },
+]
+
+[[package]]
 name = "pydantic"
 version = "2.14.4"
 source = { registry = "https://pypi.org/simple" }
@@ -1689,6 +1700,19 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/da/92/1446574745d74df0c92e6aa4a7b0b3130706a4142b2d1a5869f2eaa423c6/pyyaml-6.0.3-cp314-cp314t-musllinux_1_2_x86_64.whl", hash = "sha256:16249ee61e95f858e83976573de0f5b2893b3677ba71c9dd36b9cf8be9ac6d65", size = 829923, upload-time = "2025-09-25T21:32:54.537Z" },
     { url = "https://files.pythonhosted.org/packages/f0/7a/1c7270340330e575b92f397352af856a8c06f230aa3e76f86b39d01b416a/pyyaml-6.0.3-cp314-cp314t-win_amd64.whl", hash = "sha256:4ad1906908f2f5ae4e5a8ddfce73c320c2a1429ec52eafd27138b7f1cbe341c9", size = 174062, upload-time = "2025-09-25T21:32:55.767Z" },
     { url = "https://files.pythonhosted.org/packages/f1/12/de94a39c2ef588c7e6455cfbe7343d3b2dc9d6b6b2f40c4c6565744c873d/pyyaml-6.0.3-cp314-cp314t-win_arm64.whl", hash = "sha256:ebc55a14a21cb14062aa4162f906cd962b28e2e9ea38f9b4391244cd8de4ae0b", size = 149341, upload-time = "2025-09-25T21:32:56.828Z" },
+]
+
+[[package]]
+name = "rbpodo"
+version = "0.16.14"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "numpy" },
+    { name = "pybind11" },
+]
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/0a/3f/6e6bd04a1b58fff82153615809f5f6d059a870cb6e522ed8cd95acf02290/rbpodo-0.16.14-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:b72ba1c4e25910512e1a634b5c0230f92f8ceca127d5b6a53656727e4627ecd8", size = 770706, upload-time = "2026-07-23T02:11:56.155Z" },
+    { url = "https://files.pythonhosted.org/packages/c9/34/05f29e15651e99e7e0eaa3a7be5ca9933d58e6f0c5757ea900535eeb4ca8/rbpodo-0.16.14-cp312-cp312-win_amd64.whl", hash = "sha256:62b170fd67e7b33093766a59f624c2f1e577c6168119e6f36c920a0f6551ac42", size = 527149, upload-time = "2026-07-23T02:11:57.947Z" },
 ]
 
 [[package]]

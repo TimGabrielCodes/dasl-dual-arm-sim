@@ -13,7 +13,7 @@ import numpy as np
 
 from dasl_rb5_sim import Simulation
 from dasl_rb5_sim.core.run import run_cli
-from dasl_rb5_sim.scenes.side_by_side import SideBySide
+from dasl_rb5_sim.scenes.connector_down import add_mount_argument, make_workstation
 
 
 # Reuse the original DASL teleoperation implementation.
@@ -104,24 +104,13 @@ class DualRBY1Leader(api.LeaderArm):
 
         return []
 
-    def read_frame(self):
-        """Return both leader positions and clutch states.
+    def read_left_joints_rad(self):
+        """Return the seven left-arm joint angles [rad].
 
-        Joint positions are expressed in radians.
-
-        Row 0 contains the left leader.
-        Row 1 contains the right leader.
+        Reads from the synchronized response that
+        read_joints_rad() has already received.
         """
 
-        # The inherited method performs one synchronized
-        # request containing all fourteen joint encoders.
-        right = super().read_joints_rad()
-
-        if right is None:
-            raise OSError("Joint read failed")
-
-        # Retrieve the additional left-arm measurements
-        # from the same synchronized response.
         ticks = []
 
         for i in range(7, 14):
@@ -143,15 +132,21 @@ class DualRBY1Leader(api.LeaderArm):
                 )
             )
 
-        left = (
+        return (
             np.array(ticks)
             / api.TICKS_PER_REV
             * 2
             * np.pi
         )
 
-        # Reuse both original handle-reading methods.
-        buttons = []
+    def read_tool_raw(self):
+        """Return the validated (left, right) raw tool registers.
+
+        Each value is the full 32-bit register: clutch in bits
+        8-15 and gripper trigger in bits 16-31.
+        """
+
+        raws = []
 
         for raw in (
             self.read_left_button_raw(),
@@ -164,9 +159,41 @@ class DualRBY1Leader(api.LeaderArm):
             ):
                 raise OSError("Invalid clutch reading")
 
-            buttons.append(bool(raw & 256))
+            raws.append(raw)
 
-        return np.stack([left, right]), tuple(buttons)
+        return tuple(raws)
+
+    def read_raw_frame(self):
+        """Return leader positions and both raw tool registers.
+
+        Row 0 contains the left leader, row 1 the right leader.
+        """
+
+        # The inherited method performs one synchronized
+        # request containing all fourteen joint encoders.
+        right = super().read_joints_rad()
+
+        if right is None:
+            raise OSError("Joint read failed")
+
+        left = self.read_left_joints_rad()
+
+        raw_left, raw_right = self.read_tool_raw()
+
+        return np.stack([left, right]), raw_left, raw_right
+
+    def read_frame(self):
+        """Return both leader positions and clutch states.
+
+        Joint positions are expressed in radians.
+
+        Row 0 contains the left leader.
+        Row 1 contains the right leader.
+        """
+
+        q, raw_left, raw_right = self.read_raw_frame()
+
+        return q, (bool(raw_left & 256), bool(raw_right & 256))
 
 
 def drive(sim, read):
@@ -254,7 +281,9 @@ def main():
         default="/dev/rby1_leader_arm",
     )
 
+    add_mount_argument(parser)
     args = parser.parse_args()
+    print("Simulation mount:", args.mount)
 
     if api.read_latency_timer(args.port) != 1:
         raise SystemExit(
@@ -264,23 +293,18 @@ def main():
 
     with Simulation(
         viewer=True,
-        workstation=SideBySide(),
+        workstation=make_workstation(args.mount),
         workstation_clearance=0.020,
     ) as sim:
 
-        bus = DualRBY1Leader(args.port)
+        # Imported here because leader_hardware imports this module.
+        from .leader_hardware import HardwareLeaderSource
 
-        try:
-            errors = bus.open()
-
-            if errors:
-                raise OSError(str(errors))
-
-            drive(sim, bus.read_frame)
-
-        finally:
-            # Reuse the original connection cleanup.
-            bus.close()
+        # The source owns the bus, checks frame age, and closes the
+        # port on exit. drive() is unchanged.
+        with HardwareLeaderSource(args.port) as source:
+            source.wait_first_frame(1.0)
+            drive(sim, source.read)
 
 
 if __name__ == "__main__":
