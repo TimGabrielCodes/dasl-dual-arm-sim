@@ -11,7 +11,7 @@ from dasl_rb5_sim.robots.poses import mirrored_ready_pose
 class MountedLeader:
     """Convert mapped Cartesian translations into the RB5 base frame."""
 
-    def __init__(self, hand, origin, rotation):
+    def __init__(self, hand, origin, rotation, leader_to_world=None):
         self.hand = hand
 
         # Cartesian controller coordinates are millimeters.
@@ -23,6 +23,37 @@ class MountedLeader:
         self.world_to_base = np.asarray(
             rotation, dtype=float
         ).T.copy()
+
+        self.leader_to_world = (
+            np.eye(3, dtype=float)
+            if leader_to_world is None
+            else np.asarray(
+                leader_to_world, dtype=float
+            ).copy()
+        )
+
+        if self.leader_to_world.shape != (3, 3):
+            raise ValueError(
+                "leader_to_world must be 3x3"
+            )
+
+        if not np.allclose(
+            self.leader_to_world.T
+            @ self.leader_to_world,
+            np.eye(3),
+        ):
+            raise ValueError(
+                "leader_to_world is not orthogonal"
+            )
+
+        if not np.isclose(
+            np.linalg.det(self.leader_to_world),
+            1.0,
+        ):
+            raise ValueError(
+                "leader_to_world must be a proper rotation"
+            )
+
 
     def __getattr__(self, name):
         """Preserve access to the original leader interface."""
@@ -42,7 +73,9 @@ class MountedLeader:
 
         return (
             self.origin
-            + self.world_to_base @ displacement
+            + self.world_to_base
+            @ self.leader_to_world
+            @ displacement
         )
 
 
@@ -75,6 +108,17 @@ class WorkstationAdapter(RB5TeleopAdapter):
         # Independent in-memory settings for each controller.
         settings = deepcopy(self.settings)
 
+        yaw = getattr(
+            self.workstation, "leader_world_yaw_deg", None
+        )
+
+        if yaw is not None:
+            settings.mapping.frame_yaw_deg = float(yaw)
+            settings.mapping.scale = 0.7
+            settings.mapping.speed_mm_s = 120.0
+            settings.mapping.speed_tangential_mm_s = 120.0
+            settings.mapping.accel_mm_s2 = 750.0
+
         settings.ready_pose.joints_deg = (
             self.ready_poses[index].tolist()
         )
@@ -99,5 +143,27 @@ class WorkstationAdapter(RB5TeleopAdapter):
             channel.start,
             self.workstation.rotation(side),
         )
+
+        if getattr(self.workstation, "adaptive_control", False):
+            from .adaptive_follower import AdaptiveWorldFollower
+
+            channel.plan = AdaptiveWorldFollower(
+                settings,
+                channel.robot,
+                channel.q,
+                self.workstation,
+                side,
+            )
+
+        elif getattr(self.workstation, "world_control", False):
+            from .world_follower import WorldFollower
+
+            channel.plan = WorldFollower(
+                settings,
+                channel.robot,
+                channel.q,
+                self.workstation,
+                side,
+            )
 
         return channel
