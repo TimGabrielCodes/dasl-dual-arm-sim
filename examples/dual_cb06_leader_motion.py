@@ -5,7 +5,7 @@ import mujoco as mj
 import numpy as np
 import rbpodo as rb
 
-from dual_cb06_live_shadow import LeaderGate
+from dasl_rb5_sim.safety.dual_envelope import LeaderGate
 
 from dasl_rb5_sim._teleop.settings import load_settings
 from dasl_rb5_sim._teleop.kinematics import RB5Model
