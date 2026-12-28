@@ -7,7 +7,7 @@ import numpy as np
 
 from ..paths import REPO, URDF
 from .._teleop.kinematics import RB5Model
-from .._teleop.leader import JOINT_NAMES, Clutch, LeaderModel
+from .._teleop.leader import JOINT_NAMES, Clutch, LeaderFilter, LeaderModel
 from .._teleop.mapping import Mapper
 from .._teleop.settings import load_settings
 
@@ -75,15 +75,32 @@ def handle(pressed, trigger):
 
     return (trigger << 16) | (int(bool(pressed)) << 8)
 
+def update_leader_filter(leader_filter, model, q_rad):
+    """Feed one leader frame to a LeaderFilter while the clutch is not pressed.
+
+    Taeuk's loop updates its filter on every valid leader read, pressed or not, so the filter state is
+    current at the next press. VirtualRBY1Arm.update does the same only while a hand exists.
+    """
+    if leader_filter is None:
+        return
+    q = np.asarray(q_rad, dtype=float)
+    leader_filter.update(model.wrist_center_mm(q), np.degrees(q[6]))
+
+
 class VirtualRBY1Arm:
     """Convert virtual leader readings into RB5 targets."""
 
-    def __init__(self, side, settings, start_mm):
+    def __init__(self, side, settings, start_mm, leader_filter=None, *, wrist=None):
 
         self.side = side
 
+        # Taeuk's LeaderFilter (deadband + low-pass on the wrist centre and J6), as teleop/loop.py applies
+        # it. None keeps the unfiltered behaviour for callers that have not opted in. The caller owns the
+        # filter so its state persists across clutch presses, as Taeuk's loop does.
+        self.leader_filter = leader_filter
+
         # Independent forward kinematics model.
-        self.model = wrist_model(side)
+        self.model = wrist_model(side) if wrist is None else wrist
 
         # Independent clutch state machine.
         self.clutch = Clutch()
@@ -134,6 +151,9 @@ class VirtualRBY1Arm:
         wrist = self.model.wrist_center_mm(q)
 
         angle = np.degrees(q[6])
+
+        if self.leader_filter is not None:
+            wrist, angle = self.leader_filter.update(wrist, angle)
 
         # Update the original clutch state machine.
         button, event = self.clutch.update(raw)
