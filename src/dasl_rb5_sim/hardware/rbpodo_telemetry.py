@@ -72,8 +72,11 @@ class RBPodoTelemetry:
 
         mode = int(state.real_vs_simulation_mode) & 0x0F
 
-        if mode != 1:
-            raise ValueError("Expected controller simulation mode")
+        # Telemetry is read-only in either controller mode.
+        # Never change the controller mode from this adapter.
+        if mode not in (0, 1):
+            raise ValueError(f"Unknown CB06 controller mode: {mode}")
+        self.controller_mode = "simulation" if mode == 1 else "real"
 
         # ----------------------------------------------------
         # CONTROLLER CLOCK DIAGNOSTICS

@@ -156,7 +156,8 @@ def synthetic(t):
 class LeaderGate:
     """Keep invalid poses out of the viewer and discard the old clutch anchor."""
 
-    def __init__(self, model, ids):
+    def __init__(self, model, ids, side='left'):
+        self.side = side
         self.bounds = model.jnt_range[ids]
         self.limited = model.jnt_limited[ids].astype(bool)
         self.names = [model.joint(int(i)).name for i in ids]
@@ -175,9 +176,9 @@ class LeaderGate:
                 f"{self.names[j]} {np.degrees(angles[j]):+.2f} deg "
                 f"(allowed {np.degrees(lo[j]):+.2f} to {np.degrees(hi[j]):+.2f})"
                 for j in bad
-            ) + " | Release left clutch and return inside limits"
+            ) + f" | Release {self.side} clutch and return inside limits"
         if self.wait_release and raw & 256:
-            return "In range | Release left clutch before re-engaging"
+            return f"In range | Release {self.side} clutch before re-engaging"
         self.wait_release = False
         return None
 
@@ -384,6 +385,7 @@ def run_dual():
     from rbpodo import CobotData
 
     from dasl_rb5_sim.simulation import Simulation
+    from dasl_rb5_sim.safety.teleop_validation import validate_teleop_step
     from dasl_rb5_sim.hardware.physical_telemetry_viewer import display_pose
     from dasl_rb5_sim.hardware.rbpodo_telemetry import RBPodoTelemetry
     from dasl_rb5_sim.hardware.telemetry_bridge import RB5TelemetryBridge
@@ -432,7 +434,7 @@ def run_dual():
             for side in sides
         }
         gates = {
-            side: LeaderGate(model, leader_ids[side])
+            side: LeaderGate(model, leader_ids[side], side=side)
             for side in sides
         }
 
@@ -470,26 +472,8 @@ def run_dual():
                 pose.joint_positions_rad, dtype=float
             ).copy()
 
-            # Right-arm simulation only: start J5 at -30 degrees.
-            # The physical CB06 remains read-only.
-            if side == "right":
-                sim_q[side][4] = np.deg2rad(-30.0)
-
-                limits = model.jnt_range[bridge.joint_ids[side]]
-                if (
-                    np.any(sim_q[side] < limits[:, 0])
-                    or np.any(sim_q[side] > limits[:, 1])
-                ):
-                    raise ValueError(
-                        "Right simulated ready pose violates joint limits"
-                    )
-
-                print(
-                    "RIGHT SIMULATED J5:",
-                    np.rad2deg(sim_q[side][4]),
-                    "deg",
-                    flush=True,
-                )
+            # Both simulated followers start at their actual measured CB06 poses.
+            # In particular, do not override right J5.
 
             print(
                 f"{side.upper()} CB06 READY (deg):",
@@ -563,31 +547,23 @@ def run_dual():
                         preview.dq
                     )
 
-                    lo, hi = model.jnt_range[
-                        bridge.joint_ids[side]
-                    ].T
-
-                    candidate = trial.qpos[addresses[side]]
-
-                    if (
-                        not np.isfinite(candidate).all()
-                        or np.any(candidate < lo)
-                        or np.any(candidate > hi)
-                    ):
-                        reasons.append(
-                            "predicted joint outside display limits"
-                        )
-                    else:
-                        mj.mj_forward(model, trial)
+                    accepted, reason = validate_teleop_step(
+                        sim,
+                        trial,
+                        addresses,
+                        side,
+                        np.radians(preview.dq),
+                        bridge.joint_ids,
+                    )
+                    if reason is not None:
+                        reasons.append(reason)
 
                 if reasons:
                     if preview.planner is not None:
                         preview.planner.hold()
                 elif preview.engaged and preview.dq is not None:
                     preview.planner.apply(preview.proposal)
-                    sim_q[side] = trial.qpos[
-                        addresses[side]
-                    ].copy()
+                    sim_q[side] = accepted.copy()
 
                 sim.data.qpos[addresses[side]] = sim_q[side]
 

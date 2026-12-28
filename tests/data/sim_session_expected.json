@@ -1,0 +1,45 @@
+{
+ "accepted": 116,
+ "cycles": 221,
+ "decision_counts": {
+  "None|False|": 61,
+  "None|False|One active arm per streaming segment": 40,
+  "left|False|": 1,
+  "left|False|clutch released: hold": 1,
+  "left|True|": 58,
+  "right|False|": 1,
+  "right|False|clutch released: hold": 1,
+  "right|True|": 58
+ },
+ "final_joints_deg": {
+  "left": [
+   70.167259843,
+   -1.386376514,
+   117.629511465,
+   63.771861262,
+   -109.844740158,
+   -9.201e-06
+  ],
+  "right": [
+   -70.104881722,
+   1.370019101,
+   -117.635076686,
+   -63.749944537,
+   109.907118277,
+   -8.155e-06
+  ]
+ },
+ "final_requested_mm": {
+  "left": [
+   219.903066,
+   380.1835,
+   310.01676
+  ],
+  "right": [
+   -220.230271,
+   379.995556,
+   309.88516
+  ]
+ },
+ "max_tracking_error_mm": 0.000646093
+}
