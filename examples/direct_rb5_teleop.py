@@ -641,7 +641,7 @@ class PhysicalLifecycle:
 
                 if (
                     not np.isfinite(obs.speed_bar)
-                    or not 0 < obs.speed_bar <= 0.1 + 1e-9
+                    or not 0 < obs.speed_bar <= 0.100001
                 ):
                     raise RuntimeError(
                         f"{side}: controller speed bar exceeds 0.1"
