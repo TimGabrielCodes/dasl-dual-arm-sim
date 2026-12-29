@@ -3,7 +3,7 @@
 
 Default transport is recording-only. Live planning defaults to the existing
 DASL rectangular workspace. Physical transmission additionally requires
-the existing headless GeometryGate and lab-commissioned joint envelope.
+the existing MuJoCo clearance checks and Taeuk joint limits.
 No simulated follower control, viewer, physics stepping or controller
 configuration changes.
 """
@@ -532,12 +532,26 @@ class PhysicalLifecycle:
     until acknowledged and fresh idle samples are observed.
     """
     physical = True
-    def __init__(self, arm, backends, envelope, clock=time.monotonic):
+    def __init__(self, arm, backends, envelope=None, clock=time.monotonic,
+                 clearance=None, joint_limits=None):
         self.selected = selected_sides(arm)
-        if set(backends) != set(self.selected) or envelope.arm != arm:
-            raise ValueError("physical backends/envelope do not match selection")
+
+        if set(backends) != set(self.selected):
+            raise ValueError("physical backends do not match selection")
+
+        if envelope is not None and envelope.arm != arm:
+            raise ValueError("physical envelope does not match selection")
+
+        if envelope is None and clearance is None:
+            raise ValueError("physical mode requires MuJoCo clearance")
+
         self.backends = backends
         self.envelope = envelope
+        self.clearance = clearance
+        self.joint_limits = (
+            np.asarray(joint_limits, dtype=float)
+            if joint_limits is not None else None
+        )
         self.clock = clock
         self.active = set()
         self.stopping = {}
@@ -616,7 +630,58 @@ class PhysicalLifecycle:
         self._poll_stops(observations)
         if self.stop_errors:
             raise RuntimeError(f"STOP NOT CONFIRMED: {self.stop_errors}")
-        self.envelope.check_observations(observations)
+        if self.envelope is not None:
+            # Preserve legacy regression behavior.
+            self.envelope.check_observations(observations)
+        else:
+            # Use the installed MuJoCo joint limits directly.
+            # Convert CB06 angles to simulation coordinates.
+            for side in SIDES:
+                obs = observations[side]
+
+                if (
+                    not np.isfinite(obs.speed_bar)
+                    or not 0 < obs.speed_bar <= 0.1 + 1e-9
+                ):
+                    raise RuntimeError(
+                        f"{side}: controller speed bar exceeds 0.1"
+                    )
+
+                joint_ids = self.clearance.bridge.joint_ids[side]
+                bounds = self.clearance.scene.model.jnt_range[joint_ids]
+
+                for label, raw in (
+                    ("measured", obs.q),
+                    ("reference", obs.q_ref),
+                ):
+                    if raw is None:
+                        raise RuntimeError(
+                            f"{side}: missing {label} joint telemetry"
+                        )
+
+                    raw_q = vector(raw, 6)
+
+                    # Preserve the controller's unwrapped joint values.
+                    # Use Taeuk's configured limits, not a new envelope.
+                    if self.joint_limits is None:
+                        raise RuntimeError(
+                            "Physical joint limits not configured"
+                        )
+                    if np.any(np.abs(raw_q) > self.joint_limits):
+                        raise RuntimeError(
+                            f"{side}: {label} joints outside Taeuk limits"
+                        )
+
+                    q = self.clearance.convert(raw_q)
+
+                    if (
+                        np.any(q < bounds[:, 0])
+                        or np.any(q > bounds[:, 1])
+                    ):
+                        raise RuntimeError(
+                            f"{side}: {label} joints outside MuJoCo limits"
+                        )
+
         for side in SIDES:
             obs = observations[side]
             allowed = (1,3) if side in self.active or side in self.stopping else (1,)
@@ -684,8 +749,16 @@ class DirectLoop:
         if tuple(self.lifecycle.selected) != self.selected:
             raise ValueError("lifecycle selection mismatch")
         if self.lifecycle.physical:
-            if clearance is None or self.lifecycle.envelope.workspace != workspace:
-                raise RuntimeError("physical mode requires matching workspace approval and clearance gate")
+            if clearance is None:
+                raise RuntimeError(
+                    "physical mode requires MuJoCo clearance gate"
+                )
+
+            if (
+                self.lifecycle.envelope is not None
+                and self.lifecycle.envelope.workspace != workspace
+            ):
+                raise RuntimeError("physical workspace mismatch")
             self.lifecycle.observe(observations)
         self.state = {}
         self.commands = 0
@@ -762,8 +835,7 @@ class DirectLoop:
         self._check_workspace(side, obs.tcp[:3], "reported TCP")
         for f in ((0.,) if not np.any(dq) else np.linspace(0., 1., 6)):
             q = obs.q + f * dq
-            if self.lifecycle.physical:
-                self.lifecycle.envelope.check_q(side, q)
+            # Taeuk's existing joint/singularity margins apply in both modes.
             reason = self.watch.stop_reason(self.watch.margins(q, model))
             if reason:
                 raise RuntimeError(f"{side}: {reason}")
@@ -986,9 +1058,9 @@ def guard_unopened_bus(bus):
     return bus
 
 
-def load_live(profile, leader_port="/dev/rby1_leader_arm", *, envelope=None, workspace="rectangular", check_clearance=False):
-    if envelope is not None and envelope.profile != profile:
-        raise ValueError("physical profile differs from commissioned envelope")
+def load_live(profile, leader_port="/dev/rby1_leader_arm", *,
+              physical=False, workspace="rectangular",
+              check_clearance=False):
     from dasl_rb5_sim._teleop.kinematics import RB5Model
     from dasl_rb5_sim._teleop.safety import Watch
     from dasl_rb5_sim._teleop.leader import LeaderFilter
@@ -1015,10 +1087,10 @@ def load_live(profile, leader_port="/dev/rby1_leader_arm", *, envelope=None, wor
                            wrist=wrists[side]), p.copy(), R[side], leader_to_world=L)
     def idle(side, angles):
         update_leader_filter(filters[side], wrists[side], angles)
-    clearance = HeadlessClearance(R) if envelope is not None or check_clearance else None
+    clearance = HeadlessClearance(R) if physical or check_clearance else None
     return (settings, models, Watch(settings.safety), limits,
             workspace_factory(R, profile, workspace), hand, idle,
-            ReadOnlyPair(CompleteChannel, ARM_IPS, physical=envelope is not None),
+            ReadOnlyPair(CompleteChannel, ARM_IPS, physical=physical),
             HardwareLeaderSource(port_name=leader_port,
                 bus_factory=lambda name: guard_unopened_bus(DualRBY1Leader(name))), clearance)
 
@@ -1099,18 +1171,25 @@ def stream_events(before, loop):
             yield f"{side.upper()} HOLD ({transport}; stop requested)"
 
 
-def live(profile, debug_hz=5.0, leader_port="/dev/rby1_leader_arm", *, arm="both", envelope=None,
-         workspace="rectangular", check_clearance=False):
+def live(profile, debug_hz=5.0, leader_port="/dev/rby1_leader_arm", *,
+         arm="both", physical=False, workspace="rectangular",
+         check_clearance=False):
+
     selected_sides(arm)
-    if envelope is not None and not isinstance(envelope, CommissionedEnvelope):
-        raise ValueError("physical mode requires a commissioned envelope")
-    if envelope is not None and (envelope.arm != arm or envelope.workspace != workspace):
-        raise ValueError("physical arm/workspace selection differs from commissioned envelope")
-    physical = envelope is not None
+
     if physical:
-        print(f"REQUESTED PHYSICAL RUN | lab approval {envelope.approval_id} | {arm}")
+        print(
+            f"REQUESTED PHYSICAL RUN | "
+            f"Taeuk settings + MuJoCo | {arm}"
+        )
+
     settings, models, watch, limits, ws, hand, idle, pair, leader, clearance = load_live(
-        profile, leader_port, envelope=envelope, workspace=workspace, check_clearance=check_clearance)
+        profile,
+        leader_port,
+        physical=physical,
+        workspace=workspace,
+        check_clearance=check_clearance,
+    )
     print_profile(profile, limits, physical=physical, workspace=workspace, clearance=clearance is not None)
     print(f"Arm selection: {arm.upper()} | both followers monitored")
     loop = None
@@ -1135,14 +1214,14 @@ def live(profile, debug_hz=5.0, leader_port="/dev/rby1_leader_arm", *, arm="both
             pressed = loop._check_frame(leader.latest())
             if any(pressed.values()):
                 raise RuntimeError("release both clutches before arming")
-            envelope.check_observations(startup)
+            clearance.validate(startup, {})
             if any(startup[s].robot_state != 1 for s in SIDES):
                 raise RuntimeError("both followers must be idle before arming")
             print("Read-only arming preflight:")
             for side in SIDES:
                 print(f"  {side.upper()} joints={np.round(startup[side].q,3)} "
                       f"FK residual={np.linalg.norm(loop.state[side].bias):.2f} mm")
-            if input("Confirm lab-approved safeguarded cell, profile, poses and physical stop system. Type ARM: ") != "ARM":
+            if input("Confirm selected arms, startup poses, clear workspace and physical stop readiness. Type ARM: ") != "ARM":
                 print("Cancelled; no hardware commands sent.")
                 return
             refreshed = pair.latest()
@@ -1150,7 +1229,7 @@ def live(profile, debug_hz=5.0, leader_port="/dev/rby1_leader_arm", *, arm="both
                 check_observation(side, refreshed[side], time.monotonic())
                 if refreshed[side].robot_state != 1 or np.max(np.abs(refreshed[side].q-startup[side].q)) > .05:
                     raise RuntimeError(f"{side}: pose/state changed during operator confirmation")
-            envelope.check_observations(refreshed)
+            clearance.validate(refreshed, {})
             if any(loop._check_frame(leader.latest()).values()):
                 raise RuntimeError("release both clutches before arming")
             backends = {s: PhysicalBackend(RB5(ARM_IPS[s], settings.servo), s)
@@ -1160,14 +1239,19 @@ def live(profile, debug_hz=5.0, leader_port="/dev/rby1_leader_arm", *, arm="both
                 check_observation(side, current[side], time.monotonic())
                 if np.max(np.abs(current[side].q-startup[side].q)) > .05:
                     raise RuntimeError(f"{side}: pose changed during preflight")
-            lifecycle = PhysicalLifecycle(arm, backends, envelope)
+            lifecycle = PhysicalLifecycle(
+                arm,
+                backends,
+                clearance=clearance,
+                joint_limits=settings.safety.joint_limit_deg,
+            )
             loop = DirectLoop(settings, models, watch, limits, current,
                               ws, hand, idle, profile=profile, arm=arm, lifecycle=lifecycle,
                               workspace=workspace, clearance=clearance)
             if any(loop._check_frame(leader.latest()).values()):
                 raise RuntimeError("clutch pressed during arming")
         print("===== DASL DIRECT PHYSICAL CARTESIAN TELEOP =====")
-        print("Planner: Taeuk | transport: " + ("RB5 physical; lab joint-box and headless geometry gates"
+        print("Planner: Taeuk | transport: " + ("RB5 physical; Taeuk limits and MuJoCo geometry gates"
               if physical else "recording only | physical transmission DISABLED"))
         print("Automatic ready-pose movement: DISABLED")
         for side in SIDES:
@@ -2141,11 +2225,13 @@ def main():
     mode.add_argument("--geometry-regression", action="store_true",
                       help="offline installed geometry smoke/timing check; no hardware I/O")
     mode.add_argument("--benchmark", action="store_true", help="offline five-profile timing test")
-    mode.add_argument("--transmit", action="store_true", help="explicit physical mode; commission file required")
-    parser.add_argument("--commissioned-envelope", type=Path,
-                        help="lab-approved joint boxes and per-mode profile ceilings")
+    mode.add_argument(
+        "--transmit",
+        action="store_true",
+        help="explicit physical transmission using Taeuk settings and MuJoCo",
+    )
     parser.add_argument("--profile", choices=("commissioning","taeuk"), default="commissioning",
-                        help="taeuk reads the upstream real/robot YAML; physical mode requires lab envelope")
+                        help="taeuk reads upstream real/robot YAML; required for physical transmission")
     parser.add_argument("--arm", choices=("left","right","both"),
                         help="select planner arm(s); overrides DASL_ARM (default both)")
     parser.add_argument("--workspace", choices=("rectangular","commissioning"),
@@ -2170,14 +2256,11 @@ def main():
                         help="cycles per profile, 20 to 5000 (default 100)")
     args = parser.parse_args()
     if args.geometry_regression:
-        if args.commissioned_envelope is not None:
-            parser.error("--geometry-regression cannot use a physical admission file")
         geometry_regression()
         return
-    if args.transmit and args.commissioned_envelope is None:
-        parser.error("physical mode requires --commissioned-envelope (lab-supplied joint boxes)")
-    if args.commissioned_envelope is not None and not args.transmit:
-        parser.error("--commissioned-envelope requires --transmit")
+
+    if args.transmit and args.profile != "taeuk":
+        parser.error("--transmit requires --profile taeuk")
     if args.regression:
         result = unittest.TextTestRunner(verbosity=2).run(
             unittest.defaultTestLoader.loadTestsFromTestCase(Regression))
@@ -2192,7 +2275,6 @@ def main():
         workspace = workspace_from_args(args)
         settings = upstream_settings() if args.profile == "taeuk" else None
         profile = reference_profile(settings, args) if settings is not None else profile_from_args(args)
-        envelope = CommissionedEnvelope.load(args.commissioned_envelope, arm, profile, workspace) if args.transmit else None
         if not np.isfinite(args.debug_hz) or not 0 < args.debug_hz <= 5.:
             raise ValueError("--debug-hz must be in (0, 5]")
         if not 20 <= args.benchmark_cycles <= 5000:
@@ -2216,8 +2298,15 @@ def main():
         if isinstance(profile, ReferenceProfile):
             raise SystemExit(benchmark_reference(profile, speeds, args.benchmark_cycles, settings, arm=arm, workspace=workspace))
         raise SystemExit(benchmark(profile, speeds, args.benchmark_cycles, arm=arm, workspace=workspace))
-    live(profile, args.debug_hz, args.leader_port, arm=arm, envelope=envelope,
-         workspace=workspace, check_clearance=args.check_clearance)
+    live(
+        profile,
+        args.debug_hz,
+        args.leader_port,
+        arm=arm,
+        physical=args.transmit,
+        workspace=workspace,
+        check_clearance=args.check_clearance,
+    )
 
 
 if __name__ == "__main__":

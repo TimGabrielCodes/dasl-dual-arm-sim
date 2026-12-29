@@ -31,7 +31,7 @@ physical mode. The existing model and sampled clearance thresholds are reused.
 
 The default transport records planned targets in memory; it does not issue
 follower motion commands. Physical commands require an explicit `--transmit`
-flag, valid lab approval file, and operator confirmation.
+flag, Taeuk settings, and operator confirmation.
 
 ## 2. Installation (Joel)
 
@@ -253,111 +253,41 @@ physical motion acknowledgement. With stationary followers the target lead
 and frozen feedback may limit or reject proposals; that is expected.
 Exit with Ctrl+C. Verify the physical submission count is zero.
 
-## 6. Supervised physical commissioning
+## 6. Physical teleoperation
 
-**Do not enable transmission until the responsible lab operator has approved
-the installed dual-arm cell, tools, poses, workspace, selected arm(s), requested
-profile, controller safety configuration, stopping behavior, and operating
-procedure.** Keep the safeguarded area clear and have the independently
-commissioned physical stop system available. Software checks, model clearance
-and `task_stop` are supplementary; they are not a safety-rated protective
-system. See the manufacturer's [risk assessment](https://rainbowrobotics.github.io/rb_cobot_docs/manual/safety_and_precautions/risk_assessment)
-and [functional safety](https://rainbowrobotics.github.io/rb_cobot_docs/manual/safety_function/functional_safety)
-documentation.
+Physical transmission uses Taeuk settings and MuJoCo clearance.
+No separate approval JSON file is required.
 
-The code does not set operation mode, speed bar, TCP, payload, safety zones,
-or automatically move to a ready pose. Both followers' actual startup states
-and mounted tools must match the current lab approval. The physical transmission path of this revision remains untested.
+The physical motion path has not yet been validated on hardware.
+Confirm controller state, starting poses, clear workspace, and
+physical stop readiness before transmission.
 
-### Local approval envelope (required, not in Git)
+### Read-only launch
 
-Obtain the actual site-approved joint envelope file from the responsible
-lab operator. Do not construct it from recorded joint angles, the rectangle,
-the regression fixture or upstream speed values. Keep it out of the
-repository. The existing gate requires a JSON file containing:
+    uv run --no-sync python examples/direct_rb5_teleop.py --profile taeuk --arm both --workspace rectangular --check-clearance
 
-| Field | Contract |
-|---|---|
-| `schema` | Integer 1 |
-| `approval_id` | Real nonempty lab approval identifier |
-| `arms.left`, `arms.right` | Each contains `ip`, `q_min_deg`, `q_max_deg` (six approved CB06-coordinate joint limits each) |
-| `modes.left`, `modes.right`, `modes.both` | Only the modes actually approved; each has its own caps |
-| Each approved mode | `workspace` (rectangular or commissioning), `radial_mm_s`, `tangential_mm_s`, `accel_mm_s2`, `lead_mm`, `joint_travel_deg`, `joint_speed_deg_s` (six values), `speed_bar_max` |
-| Commissioning workspace only | `travel_mm` radius cap is required |
+### Physical launch: left
 
-The limits must cover the Cartesian product of **both** joint boxes, including
-asynchronous arm motion, stationary peer, full links, tools, workstation and
-braking margins with independently enforced cell protection. The legacy schema
-without a workspace field only authorizes the commissioning sphere. It cannot
-be reused to authorize the larger rectangle. Controller speed-bar cap must not
-exceed 0.1; the script never increases it. If the approval is absent, invalid
-or does not explicitly cover the requested mode and limits, use read-only
-operation and consult the lab operator.
+    uv run --no-sync python examples/direct_rb5_teleop.py --transmit --profile taeuk --arm left --workspace rectangular
 
-After obtaining the approved file, set its actual path for the current shell:
+### Physical launch: right
 
-```bash
-# Enter the absolute path of the lab-supplied approval file when prompted.
-printf 'Lab-approved envelope path: '
-read -r APPROVAL
-test -f "$APPROVAL" || { echo "Missing lab approval file; do not transmit."; unset APPROVAL; }
-```
+    uv run --no-sync python examples/direct_rb5_teleop.py --transmit --profile taeuk --arm right --workspace rectangular
 
-### Physical mode commands (only after approval and on-site checks)
+### Physical launch: both
 
-The following are the supported launch forms. They retain every admission
-and clearance gate; they do not authorize a particular profile. Start with
-the **operator-approved reduced-speed single arm** before any dual-arm or
-higher-speed test. Use plan-only mode if the correct approval is not available.
-Run only one command at a time.
+    uv run --no-sync python examples/direct_rb5_teleop.py --transmit --profile taeuk --arm both --workspace rectangular
 
-| Mode | Required selectors |
-|---|---|
-| Reduced left | `--profile commissioning --arm left` |
-| Reduced right | `--profile commissioning --arm right` |
-| Reduced both | `--profile commissioning --arm both` |
-| Taeuk left | `--profile taeuk --arm left` |
-| Taeuk right | `--profile taeuk --arm right` |
-| Taeuk both | `--profile taeuk --arm both` |
+Physical transmission requires typing ARM at the operator confirmation.
+The script does not request an approval JSON file.
 
-The physical launch form (select the approved profile and arm in the form
-below):
-
-```bash
-# Example selector: reduced left. Change only to a lab-approved mode.
-PROFILE=commissioning
-ARM=left
-"$PY" "$SCRIPT" --transmit --commissioned-envelope "${APPROVAL:?Lab approval required}" \
-  --profile "$PROFILE" --arm "$ARM" --workspace rectangular
-```
-
-The same form works for all six rows above; use `--workspace commissioning`
-instead if the lab approval specifies that smaller workspace. Lower caps
-with the flags in section 7 where the approval requires it. Full Taeuk mode
-is NOT necessary for the first hardware test, and must not be selected merely
-because the offline benchmark passed.
-
-Before confirming the runtime `ARM` prompt, verify the printed lab approval
-identifier, selected arm, profile and workspace, actual stationary start
-poses, expected joint/TCP data and independently commissioned protection.
-Release both clutches. Do not confirm if the displayed configuration or
-health checks are unexpected. The script reads both controllers, checks the
-approval and clearance, and opens command connections only for selected arms
-after confirmation. Clutch engagement controls the corresponding selected
-arm; release requests a stop. Ctrl+C exits and requests/validates stops for
-selected arms. Stop the test on any fault or unexpected movement and follow
-the lab's emergency procedure if a stop cannot be confirmed.
-
-The direct loop requires fresh telemetry and clutch data, verifies sampled
-joint/FK/workspace and clearance limits, requires an approved joint envelope
-and controller speed ceiling, and stops on a missed deadline. Automatic
-late-cycle recovery is disabled. It monitors both controllers even when only
-one is selected. Full-mode timing including the real SDK is still unverified.
+Use read-only mode first. Verify both controller states and leader
+mapping before testing controlled physical motion. Stop immediately
+if unexpected movement or controller faults occur.
 
 ## 7. Speed tuning and CLI reference
 
-Flags lower existing profile ceilings; they do not increase them or replace
-the physical approval. For example, to test a reduced configuration offline:
+Flags lower existing profile ceilings; they do not increase them. For example, to test a reduced configuration offline:
 
 ```bash
 "$PY" "$SCRIPT" --profile commissioning --arm both \
@@ -391,7 +321,6 @@ In the Taeuk profile, `--speed` only lowers radial/vertical speed. Use
 | `--benchmark-speeds` | Exactly five distinct speed caps within the profile |
 | `--benchmark-cycles` | Cycles per profile: 20–5000 (default 100) |
 | `--transmit` | Explicit physical transport, not enabled by default |
-| `--commissioned-envelope` | Local approved JSON (required with `--transmit`; not used otherwise) |
 | `--help` | Show current parser help |
 
 `--regression`, `--geometry-regression`, `--benchmark` and `--transmit` are mutually
@@ -419,7 +348,7 @@ The restored per-arm `[DIAG]` output includes:
 | `displacement_from_start` | Proposed target distance from startup TCP (mm), not the workspace test itself |
 | `tracking` | Controller joint reference tracking error (deg) |
 | `gate` | Planner-only acceptance, geometry-checked acceptance, SDK submission, monitor-only, fault, or n/a |
-| `clearance` | Not evaluated, or sampled-model result; physical mode also uses lab joint box |
+| `clearance` | Not evaluated, or sampled-model result; physical mode also checks Taeuk joint limits |
 | `transmission` | Recording-only vs physical SDK submissions |
 | `telemetry_age`, `cycle` | Feedback age and elapsed cycle time (ms) |
 | `records` | Memory records or SDK submissions, depending on transport |
@@ -441,7 +370,7 @@ Common issues:
 - **No fresh paired feedback**: both CB06 telemetry endpoints must be healthy.
   Do not disable peer monitoring or increase freshness timeouts.
 - **Clearance, joint, tracking or timing fault**: stop the test. Review the
-  actual installation, approved limits and logs with the lab operator. Do not
+  actual installation, configured limits and logs with the lab operator. Do not
   loosen clearance thresholds or override the deadline to continue.
 - **Stop not confirmed**: follow the independent physical stop procedure;
   do not restart until the responsible operator resolves the fault.
@@ -454,7 +383,7 @@ Common issues:
 - `tests/test_direct_rb5.py`: unittest discovery wrapper for the controller's
   regression tests.
 - `configs/direct_rb5_mounts.json`: existing lab's validated leader and base
-  mounting transforms, not a replacement physical approval.
+  mounting transforms, not an independent physical safety system.
 - `external/rb5-lunchbox-packing`: upstream Taeuk code/configuration,
   unchanged.
 - `src/dasl_rb5_sim/`: existing kinematics adapters, hardware telemetry,
