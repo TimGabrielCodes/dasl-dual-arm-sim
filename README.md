@@ -8,8 +8,9 @@ command interface. The direct entry point is
 **Release status:** ready for offline regression and supervised commissioning.
 The planner and mocked lifecycle regressions passed, and the actual installed
 headless geometry check passed at previously recorded poses on the lab PC.
-The new controller has not yet been demonstrated transmitting to the physical
-arms. A passing software test is not physical commissioning or a safety rating.
+This updated controller revision has passed offline validation but has not
+yet been tested with live physical transmission. Offline tests do not
+constitute physical commissioning or a safety rating.
 
 ## 1. Architecture and hardware
 
@@ -18,7 +19,7 @@ arms. A passing software test is not physical commissioning or a safety rating.
 | Leader | RB-Y1 dual 7-joint leader, `/dev/rby1_leader_arm` |
 | Left follower | RB5-850 / CB06, `10.0.2.6` |
 | Right follower | RB5-850 / CB06, `10.0.2.7` |
-| Control cycle | 50 Hz, strict 20 ms budget |
+| Control cycle | Nominal 50 Hz; Taeuk-configured 30 ms late-send threshold |
 | Motion | Cartesian translation, with orientation captured at clutch engagement |
 | Mounting | Existing DASL connector-down rotations; `configs/direct_rb5_mounts.json` |
 | Software | Ubuntu, Python 3.12, uv, pinned repository dependencies |
@@ -155,7 +156,7 @@ Run the actual scripted regression suite:
 "$PY" "$SCRIPT" --regression
 ```
 
-Expected: 43 tests pass. This exercises the upstream planner, integrated
+Expected: 64 tests pass. This exercises the upstream planner, integrated
 loop, workspace behavior, mocked physical admission, and fault/stop lifecycle.
 The standard unittest wrapper also exists:
 
@@ -205,7 +206,7 @@ Recorded lab-PC results:
 
 All three tested sweeps passed at the recorded poses. The measurements do
 not cover the full workspace or arbitrary motion and do not guarantee that
-the combined planner, geometry and physical I/O will meet 20 ms.
+the combined planner, geometry and physical I/O will meet the configured send-gap threshold.
 
 ## 5. Live read-only operation (commands disabled)
 
@@ -261,6 +262,23 @@ No separate approval JSON file is required.
 The physical motion path has not yet been validated on hardware.
 Confirm controller state, starting poses, clear workspace, and
 physical stop readiness before transmission.
+
+### Timing and late-cycle handling
+
+Physical operation retains Taeuk's nominal 50 Hz control frequency.
+The send-gap threshold and consecutive late-cycle limit are read directly
+from the upstream configuration:
+
+- `servo.period_s`: 0.02 seconds
+- `safety.max_gap_s`: 0.03 seconds
+- `safety.max_late_cycles`: 3
+
+Late-cycle recovery retains previously submitted targets and revalidates
+the resulting motion against fresh feedback and the geometry model.
+The third consecutive late cycle requests a coordinated stop.
+
+The offline recording benchmark retains its strict 20 ms budget for
+performance comparison.
 
 ### Read-only launch
 
@@ -351,6 +369,8 @@ The restored per-arm `[DIAG]` output includes:
 | `clearance` | Not evaluated, or sampled-model result; physical mode also checks Taeuk joint limits |
 | `transmission` | Recording-only vs physical SDK submissions |
 | `telemetry_age`, `cycle` | Feedback age and elapsed cycle time (ms) |
+| `send_gap` | Interval between SDK submission starts for the arm (ms) |
+| `late_cycles` | Consecutive late-cycle count; resets after an on-time cycle |
 | `records` | Memory records or SDK submissions, depending on transport |
 
 Release both clutches if a stream must stop; a physical stop is independently
@@ -371,7 +391,7 @@ Common issues:
   Do not disable peer monitoring or increase freshness timeouts.
 - **Clearance, joint, tracking or timing fault**: stop the test. Review the
   actual installation, configured limits and logs with the lab operator. Do not
-  loosen clearance thresholds or override the deadline to continue.
+  loosen clearance thresholds or override the configured timing policy to continue.
 - **Stop not confirmed**: follow the independent physical stop procedure;
   do not restart until the responsible operator resolves the fault.
 
@@ -391,12 +411,27 @@ Common issues:
 - `examples/dual_cb06_cartesian_async.py`: legacy implementation; retained
   for historical comparison. Its flags and physical admission scheme differ.
 
-The direct code is byte-for-byte the candidate used for the reported lab
-geometry regression. The 43 offline/mocked tests passed again against the
-available branch source modules and supplied upstream implementation.
-On the development machine, a reduced-profile rectangle sweep of 20 cycles
-per speed passed all 100 cycles without a deadline miss; physical sends
-were zero. The real lab-PC geometry result is recorded in section 4. Neither
-test is a validation of physical trajectories, complete installed safety
-coverage, stop performance, or end-to-end 50 Hz execution. These remain
-on-site commissioning tasks.
+### Latest offline validation
+
+- 64 regression tests passed.
+- MuJoCo geometry regression passed at the recorded poses (318 pairs).
+- Five-speed Taeuk planner benchmark: zero late cycles and zero faults
+  across 500 timed cycles.
+- Existing diagnostic fields and default 5 Hz output retained.
+- Added send-gap and consecutive late-cycle diagnostics.
+
+The moving-feedback timing test used actual MuJoCo geometry, synthetic
+controller feedback and mocked command transports.
+
+| Arm selection | Cycles | P95 computation | Max computation | Max send gap | Late holds |
+|---|---:|---:|---:|---:|---:|
+| Left | 60 | 8.310 ms | 8.961 ms | 23.414 ms | 0 |
+| Right | 60 | 7.279 ms | 7.702 ms | 21.664 ms | 0 |
+| Both | 60 | 21.741 ms | 23.148 ms | 24.196 ms | 0 |
+
+Physical servo commands sent during validation: zero.
+
+These results establish offline behavior at the tested configurations,
+not physical trajectories, real network latency, stop performance,
+or complete physical safety coverage. Physical validation of this
+revision remains an on-site commissioning task.

@@ -8,7 +8,7 @@ No simulated follower control, viewer, physics stepping or controller
 configuration changes.
 """
 import argparse
-from copy import deepcopy
+from copy import copy, deepcopy
 from dataclasses import dataclass, replace
 import json
 import os
@@ -224,7 +224,7 @@ def workspace_label(profile, workspace):
     return f"commissioning radius {profile.travel_mm:g} mm"
 
 
-def print_profile(profile, limits, *, physical=False, workspace="commissioning", clearance=False):
+def print_profile(profile, limits, *, physical=False, workspace="commissioning", clearance=False, settings=None):
     print("===== OPERATING PROFILE =====")
     print(f"Maximum TCP speed: {profile.speed_mm_s:g} mm/s")
     print(f"Maximum acceleration: {profile.accel_mm_s2:g} mm/s²")
@@ -239,7 +239,12 @@ def print_profile(profile, limits, *, physical=False, workspace="commissioning",
     print(f"Maximum target lead: {profile.lead_mm:g} mm (requested cap)")
     print(f"Effective planner lead: {limits.max_lead_mm:g} mm")
     print(f"Control frequency: {1/PERIOD:g} Hz")
-    print("Timing policy: strict 20 ms | late-cycle recovery: disabled")
+    if physical:
+        print(f"Timing: {PERIOD*1000:g} ms nominal; Taeuk send gap "
+              f"{settings.safety.max_gap_s*1000:g} ms; "
+              f"stop at {settings.safety.max_late_cycles} consecutive late cycles")
+    else:
+        print("Timing policy: strict 20 ms (recording benchmark)")
     print("Transmission: " + ("REQUESTED | lab joint-box and geometry gates required" if physical
                               else "DISABLED (recording only)"), flush=True)
     print("Clearance: " + ("existing headless GeometryGate" if clearance else "NOT EVALUATED"), flush=True)
@@ -716,6 +721,17 @@ class Observation:
     q_ref: np.ndarray | None = None
     robot_state: int = 1
     speed_bar: float = .1
+    tcp_ref: np.ndarray | None = None
+
+
+def reference_state(obs, *, required=False):
+    # Taeuk's StateReader.latest(): plan from jnt_ref and tcp_ref.
+    # Legacy synthetic recording fixtures have no reference packet.
+    if obs.q_ref is None and obs.tcp_ref is None and not required:
+        return vector(obs.q, 6), vector(obs.tcp, 6)
+    if obs.q_ref is None or obs.tcp_ref is None:
+        raise RuntimeError("missing controller reference telemetry")
+    return vector(obs.q_ref, 6), vector(obs.tcp_ref, 6)
 
 
 def check_observation(side, obs, now):
@@ -725,6 +741,44 @@ def check_observation(side, obs, now):
         raise RuntimeError(f"{side}: controller/tracking fault {obs.health.reasons}")
     vector(obs.q, 6)
     vector(obs.tcp, 6)
+
+
+def cycle_fk_model(model):
+    """Cache only exact upstream flange transforms for one arm and cycle.
+
+    Watch.shoulder_margin(), tcp() and jacobian() all use flange().
+    Reuse the upstream calculation without changing any of those methods.
+    Never cache telemetry, limit decisions or collision decisions.
+    """
+    from dasl_rb5_sim._teleop.kinematics import RB5Model
+    if type(model) is not RB5Model:
+        return model
+    cached = copy(model)
+    flange = cached.flange
+    dh = cached._dh
+    transforms = {}
+    matrices = {}
+
+    def cached_dh(theta, d, a, alpha):
+        # Upstream flange() supplies fixed Python numeric constants for d,
+        # a and alpha. Preserve the scalar dtype and exact bits of theta.
+        angle = np.asarray(theta)
+        key = (angle.dtype.str, angle.tobytes(), d, a, alpha)
+        if key not in matrices:
+            matrices[key] = dh(theta, d, a, alpha).copy()
+        return matrices[key].copy()
+
+    cached._dh = cached_dh
+
+    def cached_flange(q):
+        a = np.asarray(q)
+        key = (a.dtype.str, a.shape, a.tobytes())
+        if key not in transforms:
+            transforms[key] = flange(q).copy()
+        return transforms[key].copy()
+
+    cached.flange = cached_flange
+    return cached
 
 
 class DirectLoop:
@@ -742,6 +796,14 @@ class DirectLoop:
         self.clearance_status = "NOT EVALUATED"
         self.settings = settings
         self.models, self.watch, self.limits = models, watch, limits
+        self._cycle_models = None
+        self.max_gap_s = float(settings.safety.max_gap_s)
+        self.max_late_cycles = int(settings.safety.max_late_cycles)
+        if not np.isfinite(self.max_gap_s) or self.max_gap_s < PERIOD or self.max_late_cycles < 1:
+            raise ValueError("invalid upstream send timing settings")
+        self.last_send = {}
+        self.last_gap = {}
+        self.late_cycles = 0
         self.hand_factory, self.idle_filter = hand_factory, idle_filter
         self.arm = arm
         self.selected = selected_sides(arm)
@@ -772,6 +834,7 @@ class DirectLoop:
         for side in SIDES:
             o = observations[side]
             check_observation(side, o, now)
+            q_ref, tcp_ref = reference_state(o, required=self.lifecycle.physical)
             p, rot = models[side].tcp(o.q)
             bias = startup_bias(side, p, rot, o.tcp[:3], o.tcp[3:])
             issue = watch.stop_reason(watch.margins(o.q, models[side]))
@@ -779,11 +842,12 @@ class DirectLoop:
                 raise RuntimeError(f"{side}: initial pose: {issue}")
             self.state[side] = SimpleNamespace(
                 home_q=o.q.copy(), home=o.tcp[:3].copy(), bias=bias,
-                target=o.tcp[:3].copy(), rpy=o.tcp[3:].copy(),
+                target=tcp_ref[:3].copy(), rpy=tcp_ref[3:].copy(),
                 previous=np.zeros(3), released=False, hand=None, goal=None,
                 workspace=workspace_factory(side, o.tcp[:3]),
             )
             self._check_workspace(side, o.tcp[:3], "initial TCP")
+            self._check_workspace(side, tcp_ref[:3], "initial reference TCP")
         self._check_clearance(observations, {})
 
     def _check_clearance(self, observations, increments):
@@ -824,14 +888,22 @@ class DirectLoop:
     def _release(self, side, obs):
         st = self.state[side]
         self.lifecycle.release(side)
+        self.last_send.pop(side, None)
+        self.last_gap.pop(side, None)
+        if not self.lifecycle.active:
+            self.late_cycles = 0
         st.released = not (self.lifecycle.physical and side in self.lifecycle.stopping)
         st.hand = st.goal = None
-        st.target = obs.tcp[:3].copy()
+        _, tcp_ref = reference_state(obs, required=self.lifecycle.physical)
+        st.target = tcp_ref[:3].copy()
         st.previous = np.zeros(3)
+
+    def _model(self, side):
+        return self.models[side] if self._cycle_models is None else self._cycle_models[side]
 
     def _check_pose(self, side, obs, dq):
         """Keep existing non-geometric six-point kinematic envelope checks."""
-        st, model = self.state[side], self.models[side]
+        st, model = self.state[side], self._model(side)
         self._check_workspace(side, obs.tcp[:3], "reported TCP")
         for f in ((0.,) if not np.any(dq) else np.linspace(0., 1., 6)):
             q = obs.q + f * dq
@@ -847,6 +919,94 @@ class DirectLoop:
                 raise RuntimeError(f"{side}: outside commissioning envelope (Cartesian radius)")
             self._check_workspace(side, p + st.bias, "sampled FK TCP")
 
+    def _validated_increment(self, side, obs, target, dq_ref=None):
+        # A planned increment starts at the controller reference; MuJoCo
+        # must instead sweep from the measured joints to the predicted end.
+        q_ref, tcp_ref = reference_state(obs, required=self.lifecycle.physical)
+        target = vector(target, 3)
+        self._check_workspace(side, target, "proposed TCP")
+        self._check_workspace(side, tcp_ref[:3], "reference TCP")
+        if (np.linalg.norm(target - tcp_ref[:3]) > self.profile.lead_mm + 1e-8
+                or np.linalg.norm(target - obs.tcp[:3]) > self.profile.lead_mm + 1e-8):
+            raise RuntimeError(f"{side}: excessive target lead")
+        if dq_ref is None:
+            # The target is frozen for this cycle. Recompute only its
+            # prediction from the refreshed reference, without advancing
+            # the mapper, acceleration state or target a second time.
+            dq_ref = self._model(side).predict(q_ref, target - tcp_ref[:3], dyaw_deg=0.0)
+        dq_ref = vector(dq_ref, 6)
+        if np.any(np.abs(dq_ref) > self.limits.max_dq_deg + 1e-9):
+            raise RuntimeError(f"{side}: excessive reference joint increment")
+        measured_increment = q_ref + dq_ref - obs.q
+        if obs.q_ref is not None:
+            self._check_pose(side, replace(obs, q=q_ref, tcp=tcp_ref), dq_ref)
+        self._check_pose(side, obs, measured_increment)
+        return measured_increment
+
+    def _refresh_dispatch(self, original, previous, refreshed, pending, moving):
+        changed = False
+        for side in SIDES:
+            before, after = previous[side], refreshed[side]
+            check_observation(side, after, self.clock())
+            self._check_workspace(side, after.tcp[:3], "refreshed TCP")
+            q0, tcp0 = reference_state(before, required=True)
+            q1, tcp1 = reference_state(after, required=True)
+            self._check_workspace(side, tcp1[:3], "refreshed reference TCP")
+            different = any(not np.array_equal(a, b) for a, b in (
+                (before.q, after.q), (before.tcp, after.tcp),
+                (q0, q1), (tcp0, tcp1),
+            ))
+            if after.received < before.received or (different and after.received == before.received):
+                raise RuntimeError(f"{side}: measured joints changed without new telemetry")
+            if side not in moving:
+                original_q, _ = reference_state(original[side], required=True)
+                if (np.max(np.abs(after.q - original[side].q)) > .05
+                        or np.max(np.abs(q1 - original_q)) > .05):
+                    raise RuntimeError(f"{side}: stationary joints changed during planning")
+            changed |= different
+        if changed:
+            increments = {}
+            for side in SIDES:
+                obs = refreshed[side]
+                if side in pending:
+                    increments[side] = self._validated_increment(side, obs, pending[side])
+                else:
+                    self._check_pose(side, obs, np.zeros(6))
+            # Include both proposals, even if one was already submitted in
+            # this cycle. Never reuse a sweep seeded at the old measured pose.
+            self._check_clearance(refreshed, increments)
+        return changed
+
+    def _late(self, started, sides):
+        now = self.clock()
+        return any(now - self.last_send.get(s, started) > self.max_gap_s for s in sides)
+
+    def _count_late(self):
+        self.late_cycles += 1
+        if self.late_cycles >= self.max_late_cycles:
+            raise RuntimeError(f"{self.late_cycles} consecutive late send-gap cycles")
+
+    def _freeze_pending(self, pending, moving, observations, sent=()):
+        # No new stream may start during late recovery. Freeze the unsent
+        # active targets; preserve any target already submitted this cycle.
+        # Validate the resulting pair together before another submission.
+        if (not moving or not moving.issubset(pending)
+                or not moving.issubset(self.last_send)):
+            raise RuntimeError("send-gap exceeded without a validated active hold")
+        self._count_late()
+        held = {s: (pending[s] if s in sent else self.state[s].target).copy()
+                for s in pending if s in moving}
+        increments = {}
+        for side in SIDES:
+            obs = observations[side]
+            if side in held:
+                increments[side] = self._validated_increment(side, obs, held[side])
+            else:
+                self._check_pose(side, obs, np.zeros(6))
+        self._check_clearance(observations, increments)
+        self.last_proposed = {s: target.copy() for s,target in held.items()}
+        return held
+
     def cycle(self, frame, observations, latest=None, *, enforce_deadline=True,
               latest_observations=None, cycle_started=None):
         from dasl_rb5_sim.control.dual_cycle import plan_candidate
@@ -858,6 +1018,7 @@ class DirectLoop:
         self.last_gate = "n/a"
         self.clearance_status = "NOT EVALUATED"
         try:
+            self._cycle_models = {s: cycle_fk_model(self.models[s]) for s in SIDES}
             pressed = self._check_frame(frame)
             self.last_pressed = pressed.copy()
             check_selected_clutches(pressed, self.selected)
@@ -877,8 +1038,15 @@ class DirectLoop:
                     self._release(side, observations[side])
             pending = {}
             increments = {}
+            moving = set(self.lifecycle.active)
+            if self.lifecycle.physical and not moving.issubset(self.last_send):
+                raise RuntimeError("active stream lacks last successful submission")
+            late = self.lifecycle.physical and self._late(started, moving)
+            if late:
+                self._count_late()
             for index, side in enumerate(SIDES):
                 st, obs = self.state[side], observations[side]
+                q_ref, tcp_ref = reference_state(obs, required=self.lifecycle.physical)
                 # Idle measured state still has to be valid.
                 if side not in self.lifecycle.active:
                     self._check_pose(side, obs, np.zeros(6))
@@ -897,33 +1065,38 @@ class DirectLoop:
                     continue
                 if new_frame:
                     if st.hand is None:
-                        st.hand = self.hand_factory(side, obs.tcp[:3].copy())
+                        st.hand = self.hand_factory(side, tcp_ref[:3].copy())
                         st.hand.update(angles, raw & ~0xff00)
-                        st.rpy = obs.tcp[3:].copy()
+                        st.rpy = tcp_ref[3:].copy()
                     st.goal = vector(st.hand.update(angles, raw), 3)
                 if st.hand is None or not st.hand.clutch.engaged:
                     if side in self.lifecycle.active:
                         raise RuntimeError(f"{side}: active stream lost clutch engagement")
                     continue
+                if late:
+                    if side in moving:
+                        target = st.target.copy()
+                        self.last_proposed[side] = target.copy()
+                        pending[side] = target
+                        increments[side] = self._validated_increment(side, obs, target)
+                    continue
                 if side not in self.lifecycle.active:
-                    if np.linalg.norm(st.goal - obs.tcp[:3]) < 0.3:
+                    if np.linalg.norm(st.goal - tcp_ref[:3]) < 0.3:
                         continue
-                    st.target = obs.tcp[:3].copy()
+                    st.target = tcp_ref[:3].copy()
                     st.previous = np.zeros(3)
                 candidate = plan_candidate(
-                    st.target, st.goal, obs.tcp[:3], obs.q, self.models[side],
+                    st.target, st.goal, tcp_ref[:3], q_ref, self._model(side),
                     st.workspace, self.limits, self.watch, st.previous, self.profile.lead_mm,
                 )
                 if candidate.reason:
                     raise RuntimeError(f"{side}: {candidate.reason}")
                 target, dq = vector(candidate.target, 3), vector(candidate.dq, 6)
                 self.last_proposed[side] = target.copy()
-                self._check_workspace(side, target, "proposed TCP")
-                self._check_pose(side, obs, dq)
-                if np.linalg.norm(target - obs.tcp[:3]) > self.profile.lead_mm + 1e-8:
-                    raise RuntimeError(f"{side}: excessive target lead")
                 pending[side] = target
-                increments[side] = dq
+                increments[side] = self._validated_increment(side, obs, target, dq)
+            if self.lifecycle.physical and not moving.issubset(pending):
+                raise RuntimeError("active stream has no validated target")
             self._check_clearance(observations, increments)
             # Evaluate both proposals before recording either. Read the clutch
             # again to avoid dispatching after a release during planning.
@@ -939,9 +1112,16 @@ class DirectLoop:
                     return
             for side in SIDES:
                 check_observation(side, observations[side], self.clock())
-            if enforce_deadline and self.clock() - started > PERIOD:
-                raise RuntimeError("20 ms cycle deadline exceeded")
-            for side, target in pending.items():
+            if not self.lifecycle.physical and enforce_deadline and self.clock() - started > PERIOD:
+                raise RuntimeError("20 ms recording cycle deadline exceeded")
+            if self.lifecycle.physical and not late and self._late(started, pending):
+                pending = self._freeze_pending(pending, moving, observations)
+                late = True
+            validated = observations
+            sent = set()
+            for side in tuple(pending):
+                if side not in pending:
+                    continue
                 self.lifecycle.begin(side)
                 if self.lifecycle.physical:
                     # Recheck freshness and clutch before EACH actual submission.
@@ -952,17 +1132,46 @@ class DirectLoop:
                         raise RuntimeError("clutch changed during physical dispatch")
                     refreshed = latest_observations()
                     self.lifecycle.observe(refreshed)
+                    changed = self._refresh_dispatch(observations, validated, refreshed, pending, moving)
+                    validated = refreshed
+                    if changed:
+                        current = self._check_frame(latest())
+                        self.last_pressed = current.copy()
+                        check_selected_clutches(current, self.selected)
+                        if current != pressed:
+                            raise RuntimeError("clutch changed during physical revalidation")
                     for peer in SIDES:
-                        check_observation(peer, refreshed[peer], self.clock())
-                        self._check_workspace(peer, refreshed[peer].tcp[:3], "refreshed TCP")
-                        if np.max(np.abs(refreshed[peer].q-observations[peer].q)) > .05:
-                            raise RuntimeError(f"{peer}: measured joints changed during planning")
-                    if self.clock()-started > PERIOD:
-                        raise RuntimeError("20 ms dispatch deadline exceeded")
+                        check_observation(peer, validated[peer], self.clock())
+                    remaining = set(pending) - sent
+                    if not late and self._late(started, remaining):
+                        if side not in moving:
+                            raise RuntimeError("send-gap exceeded during startup dispatch")
+                        pending = self._freeze_pending(pending, moving, validated, sent)
+                        late = True
+                        current = self._check_frame(latest())
+                        self.last_pressed = current.copy()
+                        check_selected_clutches(current, self.selected)
+                        if current != pressed:
+                            raise RuntimeError("clutch changed during late hold validation")
+                        for peer in SIDES:
+                            check_observation(peer, validated[peer], self.clock())
+                target = pending[side]
+                send_started = self.clock()
+                if self.lifecycle.physical and not late and self._late(started, set(pending)-sent):
+                    raise RuntimeError("send-gap exceeded immediately before dispatch")
                 self.lifecycle.send(side, target, self.state[side].rpy)
+                if self.lifecycle.physical:
+                    previous_send = self.last_send.get(side)
+                    if previous_send is not None:
+                        self.last_gap[side] = send_started - previous_send
+                    self.last_send[side] = send_started
+                moving.add(side)
+                sent.add(side)
                 self.commands += 1
-                if self.lifecycle.physical and self.clock()-started > PERIOD:
-                    raise RuntimeError("20 ms physical submission deadline exceeded")
+                if self.lifecycle.physical and self.clock()-send_started > self.max_gap_s:
+                    raise RuntimeError("physical submission exceeded configured send gap")
+            if self.lifecycle.physical and not late:
+                self.late_cycles = 0
             # Commit only after both records succeeded.
             for side, target in pending.items():
                 st = self.state[side]
@@ -972,11 +1181,15 @@ class DirectLoop:
             self.last_gate = ("SUBMITTED (joint-box and geometry checked)" if self.lifecycle.physical
                               else "ACCEPTED (geometry checked)" if self.clearance is not None
                               else "ACCEPTED (planner only)") if pending else "n/a"
+            if late:
+                self.last_gate = "HOLD (late send gap; unsent targets frozen and revalidated)"
         except BaseException as exc:
             self.last_gate = f"REJECTED: {exc}"
             self.rejected_cycles += 1
             self.lifecycle.trip(exc)
             raise
+        finally:
+            self._cycle_models = None
 
     def close(self):
         if self.lifecycle.physical or self.lifecycle.active:
@@ -1009,7 +1222,8 @@ class ReadOnlyPair:
                 d = packet.sdata
                 obs = Observation(vector(d.jnt_ang, 6), vector(d.tcp_pos, 6),
                                   received, assess_cb06(d, active=self.physical),
-                                  vector(d.jnt_ref, 6), int(d.robot_state), float(d.default_speed))
+                                  vector(d.jnt_ref, 6), int(d.robot_state), float(d.default_speed),
+                                  tcp_ref=vector(d.tcp_ref, 6))
                 with self.lock:
                     self.samples[side] = obs
                 self.stop.wait(0.005)
@@ -1124,13 +1338,16 @@ def diagnostic_lines(loop, observations, receipt, cycle_ms):
             clearance += " | LAB JOINT BOX"
         backend = loop.lifecycle.backends.get(side)
         count = backend.counts["send"] if backend else 0
+        gap = loop.last_gap.get(side)
+        gap_text = "n/a" if gap is None else f"{gap*1000:.2f} ms"
         # Compare controller-reported and proposed in the same base frame.
         yield (f"[DIAG] arm={active} side={side} mode={loop.arm} selection={selection} clutch: {clutch} | "
                f"measured_tcp={array(None if obs is None else obs.tcp[:3])} "
                f"proposed_tcp={array(p)} | displacement_from_start={displacement} | "
                f"tracking={tracking} | gate={gate} | clearance={clearance} | "
                f"transmission={physical_status} | telemetry_age={age} "
-               f"cycle={cycle_ms:.2f} ms | records={count}")
+               f"cycle={cycle_ms:.2f} ms | send_gap={gap_text} | "
+               f"late_cycles={loop.late_cycles} | records={count}")
 
 
 class DiagnosticOutput:
@@ -1190,7 +1407,7 @@ def live(profile, debug_hz=5.0, leader_port="/dev/rby1_leader_arm", *,
         workspace=workspace,
         check_clearance=check_clearance,
     )
-    print_profile(profile, limits, physical=physical, workspace=workspace, clearance=clearance is not None)
+    print_profile(profile, limits, physical=physical, workspace=workspace, clearance=clearance is not None, settings=settings)
     print(f"Arm selection: {arm.upper()} | both followers monitored")
     loop = None
     lifecycle = None
@@ -1375,6 +1592,7 @@ class Regression(unittest.TestCase):
                 accel_mm_s2=250., lead_per_step=5., max_lag_mm=10.),
             yaw=SimpleNamespace(speed_deg_s=15., range_deg=90., max_lag_deg=5.),
             safety=SimpleNamespace(joint_speed_deg_per_cycle=[1.5]*6, joint_limit_deg=[360.]*6,
+                max_gap_s=.03, max_late_cycles=3,
                 j5_slow_deg=20., j5_stop_deg=10., shoulder_slow_mm=50.,
                 shoulder_stop_mm=20., elbow_slow_deg=20., elbow_stop_deg=10.,
                 joint_limit_slow_deg=15., joint_limit_stop_deg=10., min_speed_scale=.1))
@@ -1554,7 +1772,8 @@ class Regression(unittest.TestCase):
             def request_stop(self):
                 self.counts["stop"] += 1
                 self.stop_event.set()
-        self.obs = {s: replace(o, q_ref=o.q.copy()) for s,o in self.obs.items()}
+        self.obs = {s: replace(o, q_ref=o.q.copy(), tcp_ref=o.tcp.copy())
+                    for s,o in self.obs.items()}
         self.envelope_data = spec
         self.mock_backends = {s:MockPhysical() for s in selected_sides(arm)}
         self.loop.lifecycle = PhysicalLifecycle(arm, self.mock_backends,
@@ -1673,6 +1892,359 @@ class Regression(unittest.TestCase):
         self.assertEqual(self.loop.commands,n)
         for b in self.mock_backends.values():
             self.assertTrue(b.stop_event.wait(1.))
+
+    def moving_samples(self, arm, changed_side, delta=.06):
+        """Advancing controller-reference and encoder packets, with real FK."""
+        from dasl_rb5_sim._teleop.kinematics import zyx_from_rot
+        from dasl_rb5_sim.hardware.cb06_health import assess_cb06
+        cfg = reference_fixture_settings()
+        profile = reference_profile(cfg, SimpleNamespace())
+        lc = self.physical_fixture(arm, profile, cfg)
+        self.activate_physical(arm)
+        old = {s: replace(o, received=self.now-.006) for s,o in self.obs.items()}
+        fresh = dict(self.obs)
+        o = fresh[changed_side]
+        q = o.q.copy()
+        q[0] += delta
+        # Measured joints lag the reference slightly, within the unchanged
+        # health limit; actual and reference TCP are independently derived.
+        q_ref = q.copy()
+        q_ref[0] += .01
+        p, r = self.models[changed_side].tcp(q)
+        pr, rr = self.models[changed_side].tcp(q_ref)
+        active = changed_side in lc.active
+        packet = SimpleNamespace(jnt_ang=q, jnt_ref=q_ref,
+            real_vs_simulation_mode=0, init_state_info=6, is_freedrive_mode=0,
+            collision_detect_onoff=1, op_stat_collision_occur=0,
+            op_stat_self_collision=0, op_stat_sos_flag=0, op_stat_ems_flag=0,
+            op_stat_soft_estop_occur=0, default_speed=.1,
+            robot_state=3 if active else 1)
+        fresh[changed_side] = replace(o, q=q, q_ref=q_ref,
+            tcp=np.r_[p,zyx_from_rot(r)], tcp_ref=np.r_[pr,zyx_from_rot(rr)],
+            health=assess_cb06(packet, active=active), robot_state=packet.robot_state)
+        frame = self.frame("left" in lc.active, "right" in lc.active, .2)
+        return lc, old, fresh, frame
+
+    def test_reference_planner_separate_from_measured_clearance(self):
+        from unittest.mock import patch
+        from dasl_rb5_sim.control.dual_cycle import plan_candidate
+        lc, old, fresh, frame = self.moving_samples("right", "right")
+        calls = []
+        self.loop.clearance = SimpleNamespace(validate=lambda obs, inc: calls.append((obs,inc)))
+        with patch("dasl_rb5_sim.control.dual_cycle.plan_candidate", wraps=plan_candidate) as planner:
+            self.loop.cycle(frame, fresh, latest=lambda:frame, latest_observations=lambda:fresh)
+            args = planner.call_args.args
+            np.testing.assert_array_equal(args[2], fresh["right"].tcp_ref[:3])
+            np.testing.assert_array_equal(args[3], fresh["right"].q_ref)
+        self.assertIs(calls[-1][0],fresh)
+        target = self.loop.state["right"].target
+        o = fresh["right"]
+        dq = self.models["right"].predict(o.q_ref, target-o.tcp_ref[:3], dyaw_deg=0.)
+        np.testing.assert_allclose(calls[-1][1]["right"], o.q_ref+dq-o.q, atol=1e-10)
+        lc.trip("test end")
+        self.assertTrue(self.mock_backends["right"].stop_event.wait(1.))
+
+    def test_advancing_feedback_revalidated_for_all_arm_modes(self):
+        for arm,side in (("left","left"),("right","right"),("both","right")):
+            with self.subTest(arm=arm):
+                lc,old,fresh,frame = self.moving_samples(arm,side)
+                calls = []
+                self.loop.clearance = SimpleNamespace(validate=lambda obs, inc: calls.append((obs,inc)))
+                n = self.loop.commands
+                self.loop.cycle(frame,old,latest=lambda:frame,latest_observations=lambda:fresh)
+                self.assertEqual(self.loop.commands-n,len(selected_sides(arm)))
+                self.assertIs(calls[-1][0],fresh)
+                self.assertEqual(set(calls[-1][1]),set(selected_sides(arm)))
+                self.assertIsNone(lc.fault)
+                lc.trip("test end")
+                self.assertTrue(all(b.stop_event.wait(1.) for b in self.mock_backends.values()))
+
+    def test_dual_refresh_after_first_submission(self):
+        lc,old,fresh,frame = self.moving_samples("both","right")
+        readings = iter((old,fresh))
+        calls = []
+        self.loop.clearance = SimpleNamespace(validate=lambda obs, inc: calls.append((obs,inc)))
+        n = self.loop.commands
+        self.loop.cycle(frame,old,latest=lambda:frame,latest_observations=lambda:next(readings))
+        self.assertEqual(self.loop.commands-n,2)
+        self.assertIs(calls[-1][0],fresh)
+        self.assertEqual(set(calls[-1][1]),set(SIDES))
+        lc.trip("test end")
+        self.assertTrue(all(b.stop_event.wait(1.) for b in self.mock_backends.values()))
+
+    def test_envelope_free_reference_feedback(self):
+        _,old,fresh,frame = self.moving_samples("right","right")
+        ids = {"left":np.arange(6),"right":np.arange(6,12)}
+        model = SimpleNamespace(jnt_range=np.tile([-np.pi,np.pi],(12,1)))
+        calls = []
+        clearance = SimpleNamespace(bridge=SimpleNamespace(joint_ids=ids),
+            scene=SimpleNamespace(model=model), convert=lambda q: np.deg2rad((q+180)%360-180),
+            validate=lambda obs, inc: calls.append((obs,inc)))
+        lc = PhysicalLifecycle("right",self.mock_backends,clock=lambda:self.now,
+            clearance=clearance,joint_limits=self.loop.settings.safety.joint_limit_deg)
+        lc.active.add("right")  # Existing stream, entirely mocked.
+        self.loop.lifecycle = lc
+        self.loop.clearance = clearance
+        n = self.loop.commands
+        self.loop.cycle(frame,old,latest=lambda:frame,latest_observations=lambda:fresh)
+        self.assertEqual(self.loop.commands-n,1)
+        self.assertIsNone(lc.envelope)
+        self.assertIs(calls[-1][0],fresh)
+        lc.trip("test end")
+        self.assertTrue(self.mock_backends["right"].stop_event.wait(1.))
+
+    def test_stationary_peer_drift_still_blocks_dispatch(self):
+        lc,old,fresh,frame = self.moving_samples("left","right")
+        n = self.loop.commands
+        with self.assertRaisesRegex(RuntimeError,"stationary joints changed"):
+            self.loop.cycle(frame,old,latest=lambda:frame,latest_observations=lambda:fresh)
+        self.assertEqual(self.loop.commands,n)
+        self.assertTrue(self.mock_backends["left"].stop_event.wait(1.))
+
+    def test_fresh_sweep_rejection_stops_before_send(self):
+        lc,old,fresh,frame = self.moving_samples("both","right")
+        def validate(obs,inc):
+            if obs is fresh:
+                raise RuntimeError("refreshed clearance rejection")
+        self.loop.clearance = SimpleNamespace(validate=validate)
+        n = self.loop.commands
+        with self.assertRaisesRegex(RuntimeError,"refreshed clearance rejection"):
+            self.loop.cycle(frame,old,latest=lambda:frame,latest_observations=lambda:fresh)
+        self.assertEqual(self.loop.commands,n)
+        self.assertTrue(all(b.stop_event.wait(1.) for b in self.mock_backends.values()))
+
+    def test_missing_reference_tcp_rejected(self):
+        lc,old,fresh,frame = self.moving_samples("right","right")
+        fresh["right"] = replace(fresh["right"],tcp_ref=None)
+        n = self.loop.commands
+        with self.assertRaisesRegex(RuntimeError,"missing controller reference"):
+            self.loop.cycle(frame, old,latest=lambda:frame,latest_observations=lambda:fresh)
+        self.assertEqual(self.loop.commands,n)
+        self.assertTrue(self.mock_backends["right"].stop_event.wait(1.))
+
+    def test_revalidation_can_exceed_nominal_period_within_send_gap(self):
+        lc,old,fresh,frame = self.moving_samples("both","right")
+        def validate(obs,inc):
+            if obs is fresh:
+                self.now += PERIOD+.001
+        self.loop.clearance = SimpleNamespace(validate=validate)
+        n = self.loop.commands
+        self.loop.cycle(frame,old,latest=lambda: SimpleNamespace(**{**vars(frame),"t_mono":self.now}),
+                        latest_observations=lambda:fresh)
+        self.assertEqual(self.loop.commands,n+2)
+        self.assertEqual(self.loop.late_cycles,0)
+        self.assertIsNone(lc.fault)
+        lc.trip("test end")
+        self.assertTrue(all(b.stop_event.wait(1.) for b in self.mock_backends.values()))
+
+    def advance_feedback_clock(self, dt):
+        self.now += dt
+        self.obs = {side: replace(obs, received=self.now) for side,obs in self.obs.items()}
+
+    def test_taeuk_gap_accepts_24ms_and_late_recovery_resets(self):
+        lc = self.physical_fixture("right")
+        self.activate_physical("right")
+        self.advance_feedback_clock(.024)
+        self.physical_step(False,True,.2)
+        self.assertAlmostEqual(self.loop.last_gap["right"],.024)
+        self.assertEqual(self.loop.late_cycles,0)
+        held = self.loop.state["right"].target.copy()
+        self.advance_feedback_clock(.031)
+        self.physical_step(False,True,.4)
+        self.assertEqual(self.loop.late_cycles,1)
+        self.assertIn("HOLD (late send gap",self.loop.last_gate)
+        np.testing.assert_array_equal(self.loop.state["right"].target,held)
+        np.testing.assert_array_equal(self.loop.state["right"].previous,np.zeros(3))
+        self.advance_feedback_clock(.020)
+        self.physical_step(False,True,.5)
+        self.assertEqual(self.loop.late_cycles,0)
+        self.assertFalse(np.array_equal(self.loop.state["right"].target,held))
+        lc.trip("test end")
+        self.assertTrue(self.mock_backends["right"].stop_event.wait(1.))
+
+    def test_taeuk_late_streak_freezes_both_then_stops(self):
+        lc = self.physical_fixture("both")
+        self.activate_physical("both")
+        held = {s:self.loop.state[s].target.copy() for s in SIDES}
+        n = self.loop.commands
+        for i in range(2):
+            self.advance_feedback_clock(.031)
+            self.physical_step(True,True,.3+i*.1)
+            self.assertEqual(self.loop.commands,n+2*(i+1))
+            self.assertEqual(self.loop.late_cycles,i+1)
+            for s in SIDES:
+                np.testing.assert_array_equal(self.loop.state[s].target,held[s])
+        self.advance_feedback_clock(.031)
+        with self.assertRaisesRegex(RuntimeError,"3 consecutive late send-gap cycles"):
+            self.physical_step(True,True,.6)
+        self.assertEqual(self.loop.commands,n+4)
+        self.assertTrue(all(b.stop_event.wait(1.) for b in self.mock_backends.values()))
+
+    def test_late_hold_must_pass_clearance(self):
+        lc = self.physical_fixture("both")
+        self.activate_physical("both")
+        self.advance_feedback_clock(.031)
+        n = self.loop.commands
+        def blocked(obs,inc):
+            self.assertEqual(set(inc),set(SIDES))
+            raise RuntimeError("late hold collision")
+        self.loop.clearance = SimpleNamespace(validate=blocked)
+        with self.assertRaisesRegex(RuntimeError,"late hold collision"):
+            self.physical_step(True,True,.3)
+        self.assertEqual(self.loop.commands,n)
+        self.assertTrue(all(b.stop_event.wait(1.) for b in self.mock_backends.values()))
+
+    def test_late_after_first_refresh_freezes_before_submission(self):
+        lc,old,fresh,frame = self.moving_samples("both","right")
+        held = {s:self.loop.state[s].target.copy() for s in SIDES}
+        calls = []
+        def validate(obs,inc):
+            calls.append(obs)
+            if obs is fresh and sum(o is fresh for o in calls)==1:
+                self.now += .031
+        self.loop.clearance = SimpleNamespace(validate=validate)
+        n = self.loop.commands
+        self.loop.cycle(frame,old,latest=lambda:SimpleNamespace(**{**vars(frame),"t_mono":self.now}),
+                        latest_observations=lambda:fresh)
+        self.assertEqual(self.loop.commands,n+2)
+        self.assertEqual(self.loop.late_cycles,1)
+        self.assertGreaterEqual(sum(o is fresh for o in calls),2)
+        for side in SIDES:
+            np.testing.assert_array_equal(self.loop.state[side].target,held[side])
+        lc.trip("test end")
+        self.assertTrue(all(b.stop_event.wait(1.) for b in self.mock_backends.values()))
+
+    def partial_late_fixture(self):
+        lc = self.physical_fixture("both")
+        self.activate_physical("both")
+        self.advance_feedback_clock(.025)
+        snapshot = dict(self.obs)
+        calls = 0
+
+        def latest_observations():
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                self.advance_feedback_clock(.006)
+                return self.obs
+            return snapshot
+
+        frame = self.frame(True,True,.2)
+        return lc, snapshot, frame, latest_observations
+
+    def test_partial_dispatch_late_freezes_unsent_and_revalidates(self):
+        lc,snapshot,frame,latest_observations = self.partial_late_fixture()
+        held = {s:self.loop.state[s].target.copy() for s in SIDES}
+        calls = []
+        self.loop.clearance = SimpleNamespace(validate=lambda obs,inc:calls.append((obs,inc)))
+        n = self.loop.commands
+        self.loop.cycle(frame,snapshot,latest=lambda:SimpleNamespace(**{**vars(frame),"t_mono":self.now}),
+                        latest_observations=latest_observations)
+        self.assertEqual(self.loop.commands,n+2)
+        self.assertEqual(self.loop.late_cycles,1)
+        self.assertFalse(np.array_equal(self.loop.state["left"].target,held["left"]))
+        np.testing.assert_array_equal(self.loop.state["right"].target,held["right"])
+        self.assertEqual(set(calls[-1][1]),set(SIDES))
+        self.assertIs(calls[-1][0],self.obs)
+        lc.trip("test end")
+        self.assertTrue(all(b.stop_event.wait(1.) for b in self.mock_backends.values()))
+
+    def test_partial_late_hold_clearance_failure_stops_pair(self):
+        lc,snapshot,frame,latest_observations = self.partial_late_fixture()
+        n = self.loop.commands
+        def validate(obs,inc):
+            if obs is self.obs:
+                raise RuntimeError("mixed pair late hold collision")
+        self.loop.clearance = SimpleNamespace(validate=validate)
+        with self.assertRaisesRegex(RuntimeError,"mixed pair late hold collision"):
+            self.loop.cycle(frame,snapshot,latest=lambda:SimpleNamespace(**{**vars(frame),"t_mono":self.now}),
+                            latest_observations=latest_observations)
+        self.assertEqual(self.loop.commands,n+1)
+        self.assertTrue(all(b.stop_event.wait(1.) for b in self.mock_backends.values()))
+
+    def test_late_policy_reads_fixture_settings(self):
+        cfg = reference_fixture_settings()
+        cfg.safety.max_gap_s = .027
+        cfg.safety.max_late_cycles = 2
+        lc = self.physical_fixture("left", reference_profile(cfg,SimpleNamespace()),cfg)
+        self.activate_physical("left")
+        self.advance_feedback_clock(.028)
+        self.physical_step(True,False,.3)
+        self.assertEqual(self.loop.late_cycles,1)
+        self.advance_feedback_clock(.028)
+        with self.assertRaisesRegex(RuntimeError,"2 consecutive late send-gap cycles"):
+            self.physical_step(True,False,.4)
+        self.assertTrue(self.mock_backends["left"].stop_event.wait(1.))
+
+    def test_clutch_release_during_fresh_sweep_blocks_send(self):
+        lc,old,fresh,frame = self.moving_samples("both","right")
+        released = self.frame(False,True,.2)
+        frames = iter((frame,frame,released))
+        n = self.loop.commands
+        with self.assertRaisesRegex(RuntimeError,"clutch changed during physical revalidation"):
+            self.loop.cycle(frame,old,latest=lambda:next(frames),latest_observations=lambda:fresh)
+        self.assertEqual(self.loop.commands,n)
+        self.assertTrue(all(b.stop_event.wait(1.) for b in self.mock_backends.values()))
+
+    def test_fk_cache_exact_upstream_equivalence(self):
+        # Distinct inputs, both models and all upstream FK consumers.
+        for side in SIDES:
+            model = self.models[side]
+            cached = cycle_fk_model(model)
+            for shift in (0., .001, .06, -.02):
+                q = self.obs[side].q.copy()
+                q[0] += shift
+                np.testing.assert_array_equal(cached.flange(q), model.flange(q))
+                self.assertEqual(cached.shoulder_margin(q), model.shoulder_margin(q))
+                for a,b in zip(cached.tcp(q),model.tcp(q)):
+                    np.testing.assert_array_equal(a,b)
+                np.testing.assert_array_equal(cached.jacobian(q),model.jacobian(q))
+                np.testing.assert_array_equal(cached.predict(q, [1.,0.,0.]),
+                                              model.predict(q, [1.,0.,0.]))
+
+    def test_fk_cache_reuses_only_exact_pose_and_is_isolated(self):
+        from unittest.mock import patch
+        model = self.models["left"]
+        q = self.obs["left"].q.copy()
+        with patch.object(model, "flange", wraps=model.flange) as fk:
+            cached = cycle_fk_model(model)
+            cached.shoulder_margin(q)
+            cached.tcp(q)
+            first = cached.flange(q)
+            first[:] = 0.  # Returned arrays cannot corrupt the cache.
+            self.assertEqual(fk.call_count,1)
+            self.assertFalse(np.all(cached.flange(q)==0.))
+            q[0] += .000001
+            cached.tcp(q)
+            self.assertEqual(fk.call_count,2)
+            cycle_fk_model(model).tcp(q)
+            self.assertEqual(fk.call_count,3)
+
+    def test_dh_cache_reuses_unchanged_joint_transforms(self):
+        from unittest.mock import patch
+        model = self.models["left"]
+        q1 = self.obs["left"].q.copy()
+        q2 = q1.copy()
+        q2[0] += .01
+        expected1, expected2 = model.flange(q1), model.flange(q2)
+        with patch.object(model, "_dh", wraps=model._dh) as dh:
+            cached = cycle_fk_model(model)
+            np.testing.assert_array_equal(cached.flange(q1), expected1)
+            first = dh.call_count
+            self.assertGreater(first, 1)
+            np.testing.assert_array_equal(cached.flange(q2), expected2)
+            self.assertEqual(dh.call_count, first + 1)
+            # New cycle has no previous transform state.
+            np.testing.assert_array_equal(cycle_fk_model(model).flange(q2), expected2)
+            self.assertEqual(dh.call_count, 2 * first + 1)
+
+    def test_fk_cache_cleared_after_success_and_rejection(self):
+        self.activate()
+        self.assertIsNone(self.loop._cycle_models)
+        self.now += MAX_AGE + .001
+        with self.assertRaisesRegex(RuntimeError,"stale"):
+            self.step(True,True)
+        self.assertIsNone(self.loop._cycle_models)
 
     def test_physical_sdk_adapter_checked_returns(self):
         from dasl_rb5_sim.hardware.tcp_config import verified_offset
@@ -1971,6 +2543,37 @@ class Regression(unittest.TestCase):
 
 
 
+    def test_physical_debug_retains_fields_and_reports_send_timing(self):
+        lc = self.physical_fixture("both")
+        self.activate_physical("both")
+        self.advance_feedback_clock(.024)
+        self.physical_step(True,True,.2)
+        lines = list(diagnostic_lines(self.loop,self.obs,self.now,24.0))
+        self.assertEqual(len(lines),2)
+        for side,line in zip(SIDES,lines):
+            for field in (f"side={side}", "left=PRESSED right=PRESSED",
+                          "measured_tcp=[", "proposed_tcp=[", "tracking=",
+                          "displacement_from_start=", "gate=SUBMITTED",
+                          "clearance=CHECKED", "transmission=ENABLED",
+                          "telemetry_age=", "cycle=24.00 ms", "records=",
+                          "send_gap=24.00 ms", "late_cycles=0"):
+                self.assertIn(field,line)
+        self.advance_feedback_clock(.031)
+        self.physical_step(True,True,.4)
+        for line in diagnostic_lines(self.loop,self.obs,self.now,31.0):
+            self.assertIn("gate=HOLD (late send gap",line)
+            self.assertIn("send_gap=31.00 ms",line)
+            self.assertIn("late_cycles=1",line)
+            self.assertIn("clearance=CHECKED",line)
+        self.advance_feedback_clock(.020)
+        self.physical_step(True,True,.5)
+        for line in diagnostic_lines(self.loop,self.obs,self.now,20.0):
+            self.assertIn("gate=SUBMITTED",line)
+            self.assertIn("send_gap=20.00 ms",line)
+            self.assertIn("late_cycles=0",line)
+        lc.trip("test end")
+        self.assertTrue(all(b.stop_event.wait(1.) for b in self.mock_backends.values()))
+
     def test_unopened_serial_cleanup(self):
         calls = []
         bus = SimpleNamespace(port=SimpleNamespace(ser=None), close=lambda: calls.append("closed"))
@@ -2034,6 +2637,7 @@ def reference_fixture_settings():
             accel_mm_s2=2500., lead_per_step=2., max_lag_mm=10.),
         yaw=SimpleNamespace(speed_deg_s=15., range_deg=90., max_lag_deg=5.),
         safety=SimpleNamespace(joint_speed_deg_per_cycle=[1.5]+[1.2]*5,
+            max_gap_s=.03, max_late_cycles=3,
             joint_limit_deg=[360.]*6, j5_slow_deg=20., j5_stop_deg=10.,
             shoulder_slow_mm=50., shoulder_stop_mm=20., elbow_slow_deg=20.,
             elbow_stop_deg=10., joint_limit_slow_deg=15., joint_limit_stop_deg=10., min_speed_scale=.1))
