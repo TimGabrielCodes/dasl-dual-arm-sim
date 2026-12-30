@@ -25,8 +25,24 @@ import numpy as np
 SIDES = ("left", "right")
 PERIOD = 0.020
 MAX_AGE = 0.050
+# The previous physical branches distinguish following from idle tracking.
+TRACKING_ACTIVE_DEG = 0.5
+TRACKING_IDLE_DEG = 0.1
+
+
+class MotionInterrupted(RuntimeError):
+    """A proposal was discarded; stop and require a deliberate clutch reset."""
+
+
+class StaleLeaderFrame(RuntimeError):
+    """No fresh leader data; no motion may be submitted for this cycle."""
+
+
 TRAVEL_MM = 25.0
 JOINT_TRAVEL_DEG = 20.0
+EXPANDED_JOINT_TRAVEL_MAX = 60.0
+EXPANDED_LOWER_MM = (-1650., -1300., -50.)
+EXPANDED_UPPER_MM = (1650., 150., 2550.)
 LEAD_MM = 2.0
 PHYSICAL_TRANSMISSION_IMPLEMENTED = True
 ARM_SELECTIONS = {"left": ("left",), "right": ("right",), "both": SIDES}
@@ -36,6 +52,35 @@ def selected_sides(arm):
     if arm not in ARM_SELECTIONS:
         raise ValueError(f"unknown arm selection {arm!r}; use left, right or both")
     return ARM_SELECTIONS[arm]
+
+
+def configured_send_gap(settings, arm, dual_send_gap_ms=None):
+    """Explicit dual-arm commissioning candidate; preserve the upstream default."""
+    selected_sides(arm)
+    base = float(settings.safety.max_gap_s)
+    if not np.isfinite(base) or base < PERIOD:
+        raise ValueError("invalid upstream send gap")
+    if dual_send_gap_ms is None:
+        return base
+    if arm != "both":
+        raise ValueError("dual send gap requires --arm both")
+    requested = float(dual_send_gap_ms) / 1000.
+    if not np.isfinite(requested) or not base <= requested <= .060:
+        raise ValueError("dual send gap must be between upstream gap and 60 ms")
+    return requested
+
+
+def recording_timing(values=None):
+    """Recording-only timing; physical planner and SDK unchanged."""
+    if values is None:
+        return PERIOD, PERIOD
+    period, gap = (float(v) / 1000. for v in values)
+    if not (np.isfinite(period) and np.isfinite(gap)
+            and PERIOD <= period <= gap <= MAX_AGE):
+        raise ValueError(
+            "record timing requires 20 <= period <= gap <= 50 ms"
+        )
+    return period, gap
 
 
 def arm_from_args(args, environ=None):
@@ -112,14 +157,17 @@ class ReferenceProfile:
     lead_mm: float
     travel_mm: float = TRAVEL_MM
     joint_travel_deg: float = JOINT_TRAVEL_DEG
+    expanded_workspace: bool = False
 
     def __post_init__(self):
         vals = np.asarray((self.speed_mm_s, self.tangential_speed_mm_s,
                            self.accel_mm_s2, self.lead_mm, self.travel_mm,
                            self.joint_travel_deg, *self.joint_caps_deg_s), float)
-        if (len(self.joint_caps_deg_s) != 6 or not np.isfinite(vals).all()
+        joint_cap = EXPANDED_JOINT_TRAVEL_MAX if self.expanded_workspace else JOINT_TRAVEL_DEG
+        if (not isinstance(self.expanded_workspace, bool)
+                or len(self.joint_caps_deg_s) != 6 or not np.isfinite(vals).all()
                 or np.any(vals <= 0) or self.travel_mm > TRAVEL_MM
-                or self.joint_travel_deg > JOINT_TRAVEL_DEG):
+                or self.joint_travel_deg > joint_cap):
             raise ValueError("invalid reference profile")
 
 
@@ -149,9 +197,15 @@ def reference_profile(settings, args):
         caps = np.minimum(caps, uniform)
     lead = lower(getattr(args, "lead_mm", None),
                  m.lead_per_step * max(speed, tangential) * PERIOD, "target lead")
+    expanded = getattr(args, "workspace", None) == "expanded"
+    joint_travel = getattr(args, "joint_travel_deg", None)
+    if expanded and joint_travel is None:
+        raise ValueError("expanded workspace requires explicit --joint-travel-deg")
+    cap = EXPANDED_JOINT_TRAVEL_MAX if expanded else JOINT_TRAVEL_DEG
     return ReferenceProfile(speed, tangential, accel, tuple(caps), lead,
         lower(getattr(args, "travel_mm", None), TRAVEL_MM, "offline Cartesian envelope"),
-        lower(getattr(args, "joint_travel_deg", None), JOINT_TRAVEL_DEG, "offline joint envelope"))
+        lower(joint_travel, cap, "relative joint-travel envelope"),
+        expanded_workspace=expanded)
 
 
 def reference_at_speed(profile, speed):
@@ -192,15 +246,37 @@ def workspace_from_args(args, environ=None):
     explicit_travel = getattr(args, "travel_mm", None) is not None or "DASL_TRAVEL_MM" in environ
     if requested is None:
         requested = "commissioning" if explicit_travel or getattr(args, "benchmark", False) else "rectangular"
-    if requested == "rectangular" and explicit_travel:
+    if requested in ("rectangular", "expanded") and explicit_travel:
         raise ValueError("--travel/DASL_TRAVEL_MM is a spherical cap; unset it in rectangular mode")
-    if requested not in ("rectangular", "commissioning"):
+    if requested not in ("rectangular", "commissioning", "expanded"):
         raise ValueError("unknown workspace")
     return requested
 
 
+class ExpandedRectangularRange:
+    """Explicit asymmetric workspace in workstation axes about the starting TCP."""
+    def __init__(self, origin, rotation):
+        self.origin = vector(origin, 3)
+        self.R = np.asarray(rotation, dtype=float).copy()
+        if (self.R.shape != (3, 3) or not np.isfinite(self.R).all()
+                or not np.allclose(self.R.T @ self.R, np.eye(3), atol=1e-8)
+                or not np.isclose(np.linalg.det(self.R), 1.0, atol=1e-8)):
+            raise ValueError("invalid workspace rotation")
+
+    def world_offset(self, p):
+        return self.R @ (vector(p, 3) - self.origin)
+
+    def clamp(self, p):
+        offset = np.clip(self.world_offset(p), EXPANDED_LOWER_MM, EXPANDED_UPPER_MM)
+        return self.origin + self.R.T @ offset
+
+
 def workspace_factory(rotations, profile, mode):
     from dasl_rb5_sim.safety.rectangular_workspace import RectangularRange
+    if mode == "expanded":
+        if not isinstance(profile, ReferenceProfile) or not profile.expanded_workspace:
+            raise ValueError("expanded workspace requires explicit Taeuk profile")
+        return lambda side, p: ExpandedRectangularRange(p, rotations[side])
     if mode == "rectangular":
         return lambda side, p: RectangularRange(p, rotations[side])
     if mode == "commissioning":
@@ -218,13 +294,15 @@ def workspace_factory(rotations, profile, mode):
 
 
 def workspace_label(profile, workspace):
+    if workspace == "expanded":
+        return f"expanded world XYZ {EXPANDED_LOWER_MM} to {EXPANDED_UPPER_MM} mm"
     if workspace == "rectangular":
         from dasl_rb5_sim.safety.rectangular_workspace import RECT_HALF_MM
         return f"rectangular world XYZ +/-{RECT_HALF_MM} mm (no spherical radius)"
     return f"commissioning radius {profile.travel_mm:g} mm"
 
 
-def print_profile(profile, limits, *, physical=False, workspace="commissioning", clearance=False, settings=None):
+def print_profile(profile, limits, *, physical=False, workspace="commissioning", clearance=False, settings=None, arm="both", dual_send_gap_ms=None, record_timing=None):
     print("===== OPERATING PROFILE =====")
     print(f"Maximum TCP speed: {profile.speed_mm_s:g} mm/s")
     print(f"Maximum acceleration: {profile.accel_mm_s2:g} mm/s²")
@@ -238,14 +316,22 @@ def print_profile(profile, limits, *, physical=False, workspace="commissioning",
     print(f"Joint envelope: {profile.joint_travel_deg:g} deg")
     print(f"Maximum target lead: {profile.lead_mm:g} mm (requested cap)")
     print(f"Effective planner lead: {limits.max_lead_mm:g} mm")
-    print(f"Control frequency: {1/PERIOD:g} Hz")
+    period, deadline = recording_timing(record_timing)
+    print(f"Control frequency: {1/period:g} Hz")
     if physical:
-        print(f"Timing: {PERIOD*1000:g} ms nominal; Taeuk send gap "
-              f"{settings.safety.max_gap_s*1000:g} ms; "
+        gap = configured_send_gap(settings, arm, dual_send_gap_ms)
+        print(f"Timing: {PERIOD*1000:g} ms nominal; send gap "
+              f"{gap*1000:g} ms; "
               f"stop at {settings.safety.max_late_cycles} consecutive late cycles")
+        print(f"Upstream per-submission limit: {settings.safety.max_gap_s*1000:g} ms")
+        if dual_send_gap_ms is not None:
+            print("Timing override: explicit dual-arm commissioning candidate")
+    elif record_timing is not None:
+        print(f"Timing policy: {period*1000:g} ms recording period; "
+              f"{deadline*1000:g} ms deadline; 20 ms planner timestep")
     else:
         print("Timing policy: strict 20 ms (recording benchmark)")
-    print("Transmission: " + ("REQUESTED | lab joint-box and geometry gates required" if physical
+    print("Transmission: " + ("REQUESTED | configured joint limits and geometry gates required" if physical
                               else "DISABLED (recording only)"), flush=True)
     print("Clearance: " + ("existing headless GeometryGate" if clearance else "NOT EVALUATED"), flush=True)
 
@@ -488,6 +574,66 @@ class HeadlessClearance:
             self.gate.validate_pair(moving)
 
 
+    def pair_separated(self, observations, increments):
+        """Conservative inter-arm bound over independent joint progress.
+
+        Existing sampled sweeps must pass first. If this extra bound cannot
+        establish separation in the model, use the established serial path.
+        This is not a guarantee about the real controller's path or stopping.
+        """
+        import mujoco as mj
+        model, trial = self.scene.model, self.gate.trial
+        # The scene has exactly the same checked model, pairs and thresholds.
+        trial.qpos[:] = self.scene.data.qpos
+        for side in SIDES:
+            trial.qpos[self.bridge.qpos_addresses[side]] = self.convert(
+                vector(observations[side].q, 6))
+        mj.mj_kinematics(model, trial)
+        # A proximal-to-distal telescoping bound: prior proximal rotations
+        # carry the downstream joint anchor and geometry together. Each
+        # hinge moves a point by at most |angle| * distance from its anchor.
+        joints = {}
+        for side in SIDES:
+            for jid, angle in zip(self.bridge.joint_ids[side],
+                                  np.radians(vector(increments[side], 6))):
+                body = int(model.jnt_bodyid[jid])
+                if body in joints:
+                    return False
+                joints[body] = (int(jid), abs(float(angle)))
+        movement = {}
+        def bound(g):
+            if g in movement:
+                return movement[g]
+            radius = float(model.geom_rbound[g])
+            if (int(model.geom_type[g]) not in
+                    (int(mj.mjtGeom.mjGEOM_BOX), int(mj.mjtGeom.mjGEOM_MESH))
+                    or not np.isfinite(radius) or radius <= 0):
+                return float("inf")
+            body = int(model.geom_bodyid[g])
+            distance = 0.
+            while body:
+                if body in joints:
+                    jid, angle = joints[body]
+                    distance += angle * (
+                        np.linalg.norm(trial.geom_xpos[g] - trial.xanchor[jid])
+                        + radius)
+                body = int(model.body_parentid[body])
+            movement[g] = distance
+            return distance
+        checked = False
+        for a, b, limit, inclusive, label in self.gate.pairs:
+            if label != "Inter-arm clearance":
+                continue
+            checked = True
+            required = limit + bound(a) + bound(b) + .001
+            if not np.isfinite(required) or required >= 10.:
+                return False
+            distance = mj.mj_geomDistance(model, trial, a, b, 10., None)
+            if not np.isfinite(distance) or distance <= required:
+                return False
+        return checked
+
+
 class PhysicalBackend:
     """Uses Taeuk's unmodified RB5 wrapper and its configured servo arguments.
 
@@ -497,6 +643,7 @@ class PhysicalBackend:
     def __init__(self, rb5, side):
         self.rb5, self.side = rb5, side
         self.counts = dict(begin=0, send=0, end=0, stop=0)
+        self._ack_disabled_possible = False
         from dasl_rb5_sim.hardware.tcp_config import check_reconfirmed_offset
         offset, rotation = rb5.tcp_offset()
         check_reconfirmed_offset(side, offset, rotation)
@@ -507,6 +654,8 @@ class PhysicalBackend:
 
     def begin_streaming(self):
         self.rb5.check_errors()
+        # Include an uncertain failure while entering no-ACK streaming.
+        self._ack_disabled_possible = True
         self.rb5.begin_streaming()
         self.counts["begin"] += 1
 
@@ -523,7 +672,19 @@ class PhysicalBackend:
 
     def request_stop(self):
         b = self.rb5
-        b.robot.enable_waiting_ack(b.rc)
+        if self._ack_disabled_possible:
+            # Same SDK stop command, submitted before ACK restoration.
+            # eval checks the SDK socket-send result. No-ACK success is
+            # NOT confirmation that the arm has stopped.
+            result = b.robot.eval(b.rc, "task stop",
+                                  timeout=0.5, return_on_error=True)
+            self._success(result, "initial task_stop submission")
+
+            # RBPodo 0.16.14 can block here. The lifecycle's existing stop
+            # deadline remains fail-closed; do not mark the stop confirmed.
+            if not b.robot.enable_waiting_ack(b.rc):
+                raise RuntimeError(f"{self.side}: ACK restoration failed")
+            self._ack_disabled_possible = False
         result = b.robot.task_stop(b.rc, timeout=0.5, return_on_error=True)
         self._success(result, "task_stop")
         self.counts["stop"] += 1
@@ -562,6 +723,8 @@ class PhysicalLifecycle:
         self.stopping = {}
         self.stop_errors = {}
         self.fault = None
+        self._channel_locks = {s: threading.Lock() for s in self.selected}
+        self._pair_queues = {}
 
     def begin(self, side):
         if self.fault or side not in self.selected or side in self.stopping:
@@ -570,11 +733,67 @@ class PhysicalLifecycle:
             self.active.add(side)  # Include uncertain begin failures in fault-stop.
             self.backends[side].begin_streaming()
 
-    def send(self, side, xyz, rpy):
-        if self.fault or side not in self.active or side in self.stopping:
-            raise RuntimeError(f"{side}: stream not permitted")
-        self.backends[side].send_servo(xyz, rpy)
-        self.backends[side].check_errors()
+    def send(self, side, xyz, rpy, *, before=None):
+        with self._channel_locks[side]:
+            if self.fault or side not in self.active or side in self.stopping:
+                raise RuntimeError(f"{side}: stream not permitted")
+            result = before() if before is not None else None
+            self.backends[side].send_servo(xyz, rpy)
+            self.backends[side].check_errors()
+            return result
+
+    def run_pair(self, submit, timeout):
+        """Two persistent daemon workers, one command channel per arm."""
+        from concurrent.futures import Future, wait, FIRST_EXCEPTION
+        if self.fault or self.active != set(SIDES) or self.stopping:
+            raise RuntimeError("paired stream not permitted")
+        if not self._pair_queues:
+            def worker(q):
+                while True:
+                    job = q.get()
+                    if job is None:
+                        return
+                    future, fn = job
+                    try:
+                        future.set_result(fn())
+                    except BaseException as exc:
+                        future.set_exception(exc)
+            for side in SIDES:
+                q = self._pair_queues[side] = queue.Queue()
+                threading.Thread(target=worker, args=(q,),
+                                 name=f"{side}-paired-servo", daemon=True).start()
+        ready, cancel = threading.Event(), threading.Event()
+        futures = {s: Future() for s in SIDES}
+        def job(side):
+            ready.wait()
+            if cancel.is_set():
+                raise RuntimeError("paired submission cancelled")
+            try:
+                return submit(side, cancel)
+            except BaseException:
+                cancel.set()
+                raise
+        results, errors = {}, []
+        try:
+            for side in SIDES:
+                self._pair_queues[side].put_nowait(
+                    (futures[side], lambda side=side: job(side)))
+            ready.set()
+            _, incomplete = wait(futures.values(), timeout=timeout,
+                                 return_when=FIRST_EXCEPTION)
+        finally:
+            # An undispatched job must not start after the caller leaves.
+            cancel.set()
+            ready.set()
+        for side, future in futures.items():
+            if future in incomplete:
+                errors.append(f"{side}: paired submission incomplete at wait deadline")
+            if future.done():
+                try:
+                    results[side] = future.result()
+                except BaseException as exc:
+                    errors.append(f"{side}: {exc}")
+        return results, errors
 
     def _request_stop(self, side):
         if side in self.stopping:
@@ -587,7 +806,10 @@ class PhysicalLifecycle:
         self.stopping[side] = status
         def worker():
             try:
-                self.backends[side].request_stop()
+                # Never race a stop against an in-flight SDK call on the
+                # same Cobot/ResponseCollector. A hung call remains unconfirmed.
+                with self._channel_locks[side]:
+                    self.backends[side].request_stop()
                 future.set_result(self.clock())
             except BaseException as exc:
                 future.set_exception(exc)
@@ -602,12 +824,43 @@ class PhysicalLifecycle:
             self.fault = str(reason)
             for side in self.selected:
                 self._request_stop(side)
+            for q in self._pair_queues.values():
+                q.put_nowait(None)
 
     def _poll_stops(self, observations):
         now = self.clock()
         for side, st in list(self.stopping.items()):
             if now > st.deadline:
-                self.stop_errors[side] = "stop/idle verification timeout"
+                obs = observations.get(side)
+                ack = "pending"
+
+                if st.future.done():
+                    try:
+                        st.future.result()
+                        ack = "acknowledged"
+                    except BaseException as exc:
+                        ack = f"failed: {exc}"
+
+                detail = "no observation"
+
+                if obs is not None:
+                    detail = (
+                        f"state={obs.robot_state}, "
+                        f"age={(now-obs.received)*1000:.1f} ms, "
+                        f"tracking="
+                        f"{obs.health.tracking_error_deg:.6f} deg, "
+                        f"health={obs.health.ok}, "
+                        f"reasons={obs.health.reasons}, "
+                        f"collision_history="
+                        f"{getattr(obs, 'collision_history', None)}"
+                    )
+
+                self.stop_errors[side] = (
+                    f"stop/idle verification timeout; "
+                    f"ack={ack}; "
+                    f"idle_samples={st.idle_count}; "
+                    f"{detail}"
+                )
                 continue
             if not st.future.done():
                 continue
@@ -722,6 +975,42 @@ class Observation:
     robot_state: int = 1
     speed_bar: float = .1
     tcp_ref: np.ndarray | None = None
+    collision_history: int = 0
+
+
+def reviewed_history_view(obs, reviewed):
+    """Treat only the specifically reviewed historical code as advisory."""
+    if reviewed not in (1, 2, 3) or obs.collision_history != reviewed:
+        return obs
+    reason = f"previous out-collision state {reviewed}"
+    if obs.health.reasons.count(reason) != 1:
+        return obs
+    remaining = tuple(r for r in obs.health.reasons if r != reason)
+    return replace(obs, health=replace(obs.health, state_ok=not remaining,
+                                       reasons=remaining))
+
+
+def confirm_physical_startup(pair, review, *, ask=None):
+    """Single operator confirmation before command channels open."""
+    prompt = (
+        "Confirm selected arms, startup poses, clear workspace "
+        "and physical stop readiness"
+    )
+
+    if any(o.collision_history for o in review.values()):
+        prompt += (
+            "; confirm any displayed historical collision was investigated, "
+            "resolved and controller alarm acknowledged"
+        )
+
+    prompt += ". Type ARM: "
+
+    if (input if ask is None else ask)(prompt) != "ARM":
+        return False
+
+    pair.complete_collision_review(review, confirmed=True)
+
+    return True
 
 
 def reference_state(obs, *, required=False):
@@ -734,13 +1023,261 @@ def reference_state(obs, *, required=False):
     return vector(obs.q_ref, 6), vector(obs.tcp_ref, 6)
 
 
-def check_observation(side, obs, now):
+def check_observation(side, obs, now, *, active=False):
     if not 0 <= now - obs.received <= MAX_AGE:
         raise RuntimeError(f"{side}: stale controller telemetry")
-    if not obs.health.ok or obs.health.tracking_error_deg > 0.1:
-        raise RuntimeError(f"{side}: controller/tracking fault {obs.health.reasons}")
+    if not obs.health.ok:
+        raise RuntimeError(f"{side}: controller fault {obs.health.reasons}; "
+                           f"tracking={obs.health.tracking_error_deg:.3f} deg")
+    limit = TRACKING_ACTIVE_DEG if active else TRACKING_IDLE_DEG
+    if obs.health.tracking_error_deg > limit:
+        error = obs.health.tracking_error_deg
+        raise RuntimeError(f"{side}: tracking {error:.3f} deg > {limit:g} deg "
+                           f"({'active' if active else 'idle'})")
     vector(obs.q, 6)
     vector(obs.tcp, 6)
+
+
+
+# Planning reserve, not a physical stopping-distance guarantee.
+PLANNING_RESERVE_MM = 10.0
+
+
+def bounded_expanded_candidate(
+    previous_target, goal, reference, q, model,
+    workspace, limits, watch, previous_step,
+    lead_mm, lower, upper
+):
+    from dasl_rb5_sim._teleop.mapping import clip_step
+    from dasl_rb5_sim.control.dual_cycle import (
+        Candidate, CycleKinematics, plan_candidate
+    )
+
+    previous = np.asarray(previous_target, float)
+    reference = np.asarray(reference, float)
+    prev_step = np.asarray(previous_step, float)
+
+    lower = np.asarray(lower, float)
+    upper = np.asarray(upper, float)
+
+    base = np.asarray(
+        workspace.world_offset(previous), float
+    )
+
+    R = np.column_stack([
+        workspace.world_offset(previous + e) - base
+        for e in np.eye(3)
+    ])
+
+    if not np.allclose(
+        R.T @ R, np.eye(3), rtol=0., atol=1e-8
+    ):
+        raise ValueError("Invalid workspace transformation")
+
+    if np.any(base < lower-1e-6) or np.any(base > upper+1e-6):
+        return Candidate(
+            None, None,
+            "Previous target outside hard workspace",
+            None
+        )
+
+    # Reserve space inside the hard boundary without
+    # commanding an unexpected inward jump.
+    lo = np.minimum(lower + PLANNING_RESERVE_MM, base)
+    hi = np.maximum(upper - PLANNING_RESERVE_MM, base)
+
+    world_goal = workspace.world_offset(goal)
+
+    limited_goal = (
+        previous
+        + R.T @ (np.clip(world_goal, lo, hi) - base)
+    )
+
+    cached = CycleKinematics(model)
+
+    c = plan_candidate(
+        previous, limited_goal, reference, q,
+        cached, workspace, limits, watch,
+        prev_step, lead_mm
+    )
+
+    if c.reason not in (
+        None, "Approved joint lead exceeded"
+    ):
+        return c
+
+    requested = np.asarray(c.plan.target, float)
+    requested_world = workspace.world_offset(requested)
+
+    step = requested - previous
+    step_world = R @ step
+
+    # Conservative discrete target braking.
+    a = float(limits.max_dstep_mm) / np.sqrt(3.)
+    brake_t = 1.
+
+    if a > 0.:
+        for i, v in enumerate(step_world):
+            if abs(v) < 1e-12:
+                continue
+
+            distance = max(
+                0.,
+                hi[i]-base[i] if v > 0
+                else base[i]-lo[i]
+            )
+
+            cap = (
+                2.*distance /
+                (1.+np.sqrt(1.+2.*distance/a))
+            )
+
+            brake_t = min(brake_t, cap/abs(v))
+
+    # Preserve ordinary upstream targets when valid.
+    if (
+        c.reason is None
+        and brake_t >= 1.
+        and np.all(requested_world >= lo-1e-7)
+        and np.all(requested_world <= hi+1e-7)
+    ):
+        return c
+
+    dq0 = cached.predict(
+        q, previous-reference, dyaw_deg=0.
+    )
+
+    dq1 = cached.predict(
+        q, requested-reference, dyaw_deg=0.
+    )
+
+    caps = np.asarray(limits.max_dq_deg, float)
+
+    if not all(
+        np.isfinite(v).all()
+        for v in (requested, step, dq0, dq1, caps)
+    ):
+        return Candidate(
+            None, None, "non-finite guarded target", c.plan
+        )
+
+    # Find the valid portion of the proposed segment.
+    first, last = 0., brake_t
+
+    constraints = list(zip(base, step_world, lo, hi))
+
+    constraints += list(zip(
+        dq0, dq1-dq0, -caps, caps
+    ))
+
+    for start, delta, low, high in constraints:
+
+        if abs(delta) < 1e-12:
+
+            if not low-1e-10 <= start <= high+1e-10:
+                return Candidate(
+                    None, None,
+                    "No bounded target on planned segment",
+                    c.plan
+                )
+
+            continue
+
+        x, y = sorted((
+            (low-start)/delta,
+            (high-start)/delta
+        ))
+
+        first = max(first, x)
+        last = min(last, y)
+
+    if first > last or last < 0.:
+        return Candidate(
+            None, None,
+            "No bounded target on planned segment",
+            c.plan
+        )
+
+    t = float(np.clip(last, 0., 1.))
+
+    target = previous + t*step
+    next_step = target - previous
+
+    dq = cached.predict(
+        q, target-reference, dyaw_deg=0.
+    )
+
+    step_dq = cached.predict(
+        q, next_step, dyaw_deg=0.
+    )
+
+    if (
+        not np.isfinite(dq).all()
+        or not np.isfinite(step_dq).all()
+    ):
+        return Candidate(
+            None, None, "non-finite guarded target", c.plan
+        )
+
+    if (
+        np.any(np.abs(dq) > caps+1e-9)
+        or np.any(np.abs(step_dq) > caps+1e-9)
+        or np.linalg.norm(target-reference) > lead_mm+1e-8
+        or np.linalg.norm(workspace.clamp(target)-target) > 1e-6
+        or np.any(workspace.world_offset(target) < lo-1e-7)
+        or np.any(workspace.world_offset(target) > hi+1e-7)
+    ):
+        return Candidate(
+            None, None,
+            "Guarded target failed final checks",
+            c.plan
+        )
+
+    if (
+        limits.max_dstep_mm > 0.
+        and np.linalg.norm(next_step-prev_step)
+            > limits.max_dstep_mm+1e-8
+    ):
+        return Candidate(
+            None, None,
+            "Guarded target would exceed acceleration cap",
+            c.plan
+        )
+
+    scale, _ = watch.speed_scale(
+        np.asarray(q)+dq, cached
+    )
+
+    limited_step = clip_step(
+        next_step, previous,
+        limits.max_step_mm*scale,
+        limits.max_tangential_step_mm*scale
+    )
+
+    if np.linalg.norm(limited_step-next_step) > 1e-6:
+        return Candidate(
+            None, None,
+            "Guarded target would exceed speed cap",
+            c.plan
+        )
+
+    stop = watch.stop_reason(
+        watch.margins(np.asarray(q)+dq, cached)
+    )
+
+    if stop:
+        return Candidate(None, None, str(stop), c.plan)
+
+    plan = SimpleNamespace(**vars(c.plan))
+    plan.target = target.copy()
+    plan.max_dq = float(np.max(np.abs(dq)))
+
+    plan.flags = {
+        **plan.flags,
+        "direct_guard": True
+    }
+
+    return Candidate(target, dq, None, plan)
 
 
 def cycle_fk_model(model):
@@ -785,29 +1322,64 @@ class DirectLoop:
     """The same cycle for mocked regression and live read-only acquisition."""
     def __init__(self, settings, models, watch, limits, observations,
                  workspace_factory, hand_factory, idle_filter, *, profile=None, arm="both",
-                 clock=time.monotonic, lifecycle=None, workspace="commissioning", clearance=None):
+                 clock=time.monotonic, lifecycle=None, workspace="commissioning", clearance=None,
+                 dual_send_gap_ms=None, record_timing=None):
         from dasl_rb5_sim.hardware.tcp_config import startup_bias
         self.clock = clock
         self.profile = profile if profile is not None else OperatingProfile()
         self.workspace_mode = workspace
-        if workspace not in ("commissioning", "rectangular"):
+        if workspace not in ("commissioning", "rectangular", "expanded"):
             raise ValueError("unknown workspace")
+        if getattr(self.profile, "expanded_workspace", False) != (workspace == "expanded"):
+            raise ValueError("profile/workspace expansion mismatch")
+        if workspace == "expanded" and clearance is None:
+            raise RuntimeError("expanded workspace requires MuJoCo clearance")
         self.clearance = clearance
         self.clearance_status = "NOT EVALUATED"
+        self._geometry_cache = set()
         self.settings = settings
         self.models, self.watch, self.limits = models, watch, limits
         self._cycle_models = None
-        self.max_gap_s = float(settings.safety.max_gap_s)
+        self.max_submission_s = float(settings.safety.max_gap_s)
+        self.max_gap_s = configured_send_gap(settings, arm, dual_send_gap_ms)
         self.max_late_cycles = int(settings.safety.max_late_cycles)
         if not np.isfinite(self.max_gap_s) or self.max_gap_s < PERIOD or self.max_late_cycles < 1:
             raise ValueError("invalid upstream send timing settings")
+        self.last_motion_profile = dict(
+            plan_s=0., geom_s=0., geom_calls=0,
+            geom_max_dq=0., refresh_s=0., guarded=0
+        )
         self.last_send = {}
         self.last_gap = {}
+        self.last_send_pair_age = {}
+        self.paired_dispatch = False
+        self.last_dispatch_mode = "serial"
+        # Prepared backend, no first servo submission yet. Old startup policy:
+        # prepare after existing sends, plan on a subsequent fresh cycle.
+        self.startup_anchors = {}
+        from dasl_rb5_sim.safety.right_arm_supervisor import RejectionLatch, TelemetryWatchdog
+        self.latches = {s: RejectionLatch() for s in SIDES}
+        self.leader_watch = TelemetryWatchdog(MAX_AGE, settings.safety.max_leader_fails)
         self.late_cycles = 0
         self.hand_factory, self.idle_filter = hand_factory, idle_filter
         self.arm = arm
         self.selected = selected_sides(arm)
         self.lifecycle = lifecycle if lifecycle is not None else CoordinatedStop(arm=arm)
+
+        if record_timing is not None and (
+            self.lifecycle.physical or arm != "both" or clearance is None
+        ):
+            raise ValueError(
+                "custom recording timing requires recording-only dual-arm clearance"
+            )
+
+        self.record_period_s, self.record_deadline_s = recording_timing(record_timing)
+        self.record_timing_enabled = record_timing is not None
+        self.record_last_send = {}
+        self.record_gap_max_s = 0.
+        self.record_gap_count = 0
+        self.record_gap_misses = 0
+
         if tuple(self.lifecycle.selected) != self.selected:
             raise ValueError("lifecycle selection mismatch")
         if self.lifecycle.physical:
@@ -830,6 +1402,8 @@ class DirectLoop:
         self.last_pressed = None
         self.last_gate = "n/a"
         self.rejected_cycles = 0
+        self.interruption_count = 0
+        self.last_interruption = None
         now = clock()
         for side in SIDES:
             o = observations[side]
@@ -855,28 +1429,287 @@ class DirectLoop:
             if self.lifecycle.physical:
                 raise RuntimeError("physical mode requires clearance gate")
             return
+        # Cache only exact inputs within the current control cycle.
+        # Any changed measured joint position or increment requires
+        # a fresh MuJoCo geometry validation.
+        cache_key = None
+        if self.lifecycle.physical:
+            cache_key = (
+                tuple(
+                    (side, vector(observations[side].q, 6).tobytes())
+                    for side in SIDES
+                ),
+                tuple(
+                    (side, vector(increments[side], 6).tobytes())
+                    for side in SIDES if side in increments
+                ),
+            )
+            if cache_key in self._geometry_cache:
+                self.clearance_status = "CHECKED (exact-state reuse)"
+                return
+
         self.clearance_status = "CHECKING"
+        timing = self.last_motion_profile
+
+        timing["geom_calls"] += 1
+
+        timing["geom_max_dq"] = max(
+            timing["geom_max_dq"],
+            max(
+                (float(np.max(np.abs(v)))
+                 for v in increments.values()),
+                default=0.
+            )
+        )
+
+        started = time.perf_counter()
+
         try:
             self.clearance.validate(observations, increments)
+            if cache_key is not None:
+                self._geometry_cache.add(cache_key)
         except BaseException:
             self.clearance_status = "REJECTED"
             raise
+        finally:
+            timing["geom_s"] += time.perf_counter()-started
+
         self.clearance_status = "CHECKED (sampled model)"
 
-    def _check_workspace(self, side, position, description):
+    def _check_workspace(self, side, position, description, *, proposed=False):
         """Use exactly the planner's existing workspace, not new numeric bounds."""
         position = vector(position, 3)
         clamped = vector(self.state[side].workspace.clamp(position.copy()), 3)
         if np.linalg.norm(clamped-position) > 1e-6:
-            raise RuntimeError(f"{side}: {description} outside DASL workspace")
+            error = MotionInterrupted if proposed and self.lifecycle.physical else RuntimeError
+            workspace = self.state[side].workspace
+            detail = ""
+            world_offset = getattr(workspace, "world_offset", None)
+            if callable(world_offset):
+                actual = vector(world_offset(position), 3)
+                allowed = vector(world_offset(clamped), 3)
+                excess = actual - allowed
+                detail = (f" | world XYZ={np.round(actual, 4)} mm"
+                          f" | nearest allowed={np.round(allowed, 4)} mm"
+                          f" | excess={np.round(excess, 4)} mm")
+            raise error(f"{side}: {description} outside DASL workspace{detail}")
+
+    def _check_feedback(self, side, obs):
+        # A prepared arm has not moved yet. Stopping arms may still be
+        # settling, but _poll_stops always requires the idle tolerance.
+        following = self.lifecycle.physical and (
+            side in self.last_send or
+            side in self.lifecycle.stopping)
+        check_observation(side, obs, self.clock(), active=following)
+
+    def _interrupt(self, reason):
+        """Reuse the old rejection latch; never restart while clutches are held."""
+        if self.lifecycle.fault:
+            raise RuntimeError(f"latched fault: {self.lifecycle.fault}")
+        for side in self.selected:
+            self.latches[side].reject([str(reason)])
+            self.lifecycle.release(side)
+            st = self.state[side]
+            st.released = False
+            st.hand = st.goal = None
+            st.previous = np.zeros(3)
+        self.startup_anchors.clear()
+        self.last_send.clear()
+        self.last_gap.clear()
+        self.last_send_pair_age.clear()
+        self.late_cycles = 0
+        self.last_proposed = {}
+        self.last_gate = f"HOLD (release both clutches after confirmed idle): {reason}"
+        self.last_interruption = str(reason)
+        self.interruption_count += 1
+        self.rejected_cycles += 1
+
+    def pause_stale_leader(self, reason, observations):
+        """A stale leader never supplies a target or a clutch decision."""
+        if not self.lifecycle.physical:
+            raise RuntimeError(str(reason))
+        self.last_pressed = None
+        self.clearance_status = "NOT EVALUATED"
+        self._interrupt(reason)
+        try:
+            # The originating observation can be old if a reread failed.
+            # Never use it to certify idle. Poll only fresh samples and validate
+            # all controller fields when both observations are still current.
+            now = self.clock()
+            ages = [now - observations[s].received for s in SIDES]
+            if not all(np.isfinite(a) and a >= 0 for a in ages):
+                raise RuntimeError("invalid controller timestamps during hold")
+            if all(a <= MAX_AGE for a in ages):
+                self.lifecycle.observe(observations)
+                for side in SIDES:
+                    self._check_feedback(side, observations[side])
+            else:
+                self.lifecycle._poll_stops(observations)
+                if self.lifecycle.stop_errors:
+                    raise RuntimeError(f"STOP NOT CONFIRMED: {self.lifecycle.stop_errors}")
+            self.leader_watch.record_failure(str(reason))
+            if self.leader_watch.faulted:
+                raise RuntimeError(f"leader watchdog: {self.leader_watch.reason}")
+        except BaseException as exc:
+            self.last_gate = f"REJECTED: {exc}"
+            self.lifecycle.trip(exc)
+            raise
+
+    def _wait_for_release(self, pressed, observations, latest):
+        if not any(self.latches[s].latched for s in self.selected):
+            return False
+        # No motion while a stop is pending, including a peer stop. Check
+        # actual feedback and zero-motion clearance before clearing the latch.
+        margin_holds = []
+
+        for side in SIDES:
+            obs = observations[side]
+
+            measured_hold = self._check_pose(
+                side, obs, np.zeros(6),
+                recovery_hold=True
+            )
+
+            q_ref, tcp_ref = reference_state(
+                obs, required=True
+            )
+
+            reference_hold = self._check_pose(
+                side,
+                replace(obs, q=q_ref, tcp=tcp_ref),
+                np.zeros(6),
+                recovery_hold=True
+            )
+
+            if measured_hold:
+                margin_holds.append(
+                    f"{side} measured: {measured_hold}"
+                )
+
+            if reference_hold:
+                margin_holds.append(
+                    f"{side} reference: {reference_hold}"
+                )
+
+        self._check_clearance(observations, {})
+
+        if margin_holds:
+            # Keep both streams disabled. Continue monitoring
+            # stop acknowledgement, health and collision geometry.
+            self.last_gate = (
+                "HOLD (joint stop margin; streams disabled; "
+                "valid feedback and both clutches released required): "
+                + "; ".join(margin_holds)
+            )
+
+            return True
+
+        if not self.lifecycle.stopping and not any(pressed.values()):
+            current = self._check_frame(latest())
+            self.last_pressed = current.copy()
+            check_selected_clutches(current, self.selected)
+            if any(current.values()):
+                self.last_gate = "HOLD (clutch changed before recovery confirmation)"
+                return True
+            for side in SIDES:
+                self._check_feedback(side, observations[side])
+            for side in self.selected:
+                self.latches[side].observe_clutch(False)
+                self._release(side, observations[side])
+            self.last_gate = "HOLD (fresh idle and clutch release confirmed; ready for next press)"
+        else:
+            self.last_gate = "HOLD (waiting for both clutches released and confirmed idle)"
+        return True
+
+    def _verify_startup(self, side, obs, anchor):
+        q_ref, _ = reference_state(obs, required=True)
+        if (obs.robot_state != 1 or np.max(np.abs(obs.q-anchor[0])) > .05
+                or np.max(np.abs(q_ref-anchor[1])) > .05):
+            raise RuntimeError(f"{side}: pose/state changed before first submission")
+
+    def _prepare_starting(self, sides, original, pressed, latest, latest_observations):
+        """Preflight all new streams on one fresh paired snapshot before starting any."""
+        sides = tuple(sides)
+        if not sides or self._late(self.last_send):
+            return
+
+        def verify_clutches(stage):
+            current = self._check_frame(latest())
+            self.last_pressed = current.copy()
+            check_selected_clutches(current, self.selected)
+            if current != pressed:
+                raise MotionInterrupted(f"clutch changed during {stage}")
+
+        verify_clutches("stream preparation")
+        fresh = latest_observations()
+        self.lifecycle.observe(fresh)
+
+        for peer in SIDES:
+            self._check_feedback(peer, fresh[peer])
+
+        # Validate both followers and controller references before either
+        # stream begins. Never reuse a previous cycle's telemetry.
+        anchors = {}
+        references = {}
+
+        for side in sides:
+            q_ref, _ = reference_state(original[side], required=True)
+            anchor = (original[side].q.copy(), q_ref.copy())
+
+            self._verify_startup(side, fresh[side], anchor)
+            self._check_pose(side, fresh[side], np.zeros(6))
+
+            fresh_q_ref, tcp_ref = reference_state(
+                fresh[side], required=True
+            )
+            self._check_pose(
+                side,
+                replace(fresh[side], q=fresh_q_ref, tcp=tcp_ref),
+                np.zeros(6)
+            )
+
+            anchors[side] = (
+                fresh[side].q.copy(),
+                fresh_q_ref.copy()
+            )
+            references[side] = tcp_ref.copy()
+
+        # One paired zero-motion MuJoCo validation covers both followers.
+        self._check_clearance(fresh, {})
+
+        if self._late(self.last_send):
+            return
+
+        verify_clutches("stream preparation after geometry validation")
+
+        for peer in SIDES:
+            self._check_feedback(peer, fresh[peer])
+
+        # Recheck clutches and feedback before each backend begin.
+        # No servo target is submitted during this preparation.
+        for side in sides:
+            verify_clutches("stream begin")
+
+            for peer in SIDES:
+                self._check_feedback(peer, fresh[peer])
+
+            self.lifecycle.begin(side)
+            self.startup_anchors[side] = anchors[side]
+
+            st = self.state[side]
+            st.target = references[side][:3].copy()
+            st.previous = np.zeros(3)
 
     def _check_frame(self, frame):
         from dasl_rb5_sim.hardware.cb06_health import assess_leader_frame
         ok, reason = assess_leader_frame(frame)
         if not ok or np.asarray(frame.q).shape != (2, 7):
             raise RuntimeError(f"leader frame invalid: {reason}")
-        if not 0 <= self.clock() - frame.t_mono <= MAX_AGE:
-            raise RuntimeError("stale leader frame")
+        age = self.clock() - frame.t_mono
+        if not np.isfinite(age) or age < 0:
+            raise RuntimeError("invalid leader frame timestamp")
+        if age > MAX_AGE:
+            raise StaleLeaderFrame(f"stale leader frame ({age*1000:.1f} ms)")
         pressed = {}
         for side in SIDES:
             raw = int(getattr(frame, "raw_" + side))
@@ -888,8 +1721,11 @@ class DirectLoop:
     def _release(self, side, obs):
         st = self.state[side]
         self.lifecycle.release(side)
+        self.record_last_send.pop(side, None)
+        self.startup_anchors.pop(side, None)
         self.last_send.pop(side, None)
         self.last_gap.pop(side, None)
+        self.last_send_pair_age.pop(side, None)
         if not self.lifecycle.active:
             self.late_cycles = 0
         st.released = not (self.lifecycle.physical and side in self.lifecycle.stopping)
@@ -901,53 +1737,113 @@ class DirectLoop:
     def _model(self, side):
         return self.models[side] if self._cycle_models is None else self._cycle_models[side]
 
-    def _check_pose(self, side, obs, dq):
-        """Keep existing non-geometric six-point kinematic envelope checks."""
+    def _check_pose(self, side, obs, dq, *, recovery_hold=False):
+        """Keep pose checks active during stopped recovery."""
+
+        if recovery_hold and (
+            not self.lifecycle.physical
+            or np.any(dq)
+            or self.lifecycle.active
+            or not any(
+                self.latches[s].latched
+                for s in self.selected
+            )
+        ):
+            raise RuntimeError(
+                "recovery margin hold requires stopped latched streams"
+            )
+
+        hold_reason = None
         st, model = self.state[side], self._model(side)
         self._check_workspace(side, obs.tcp[:3], "reported TCP")
         for f in ((0.,) if not np.any(dq) else np.linspace(0., 1., 6)):
             q = obs.q + f * dq
+            error = MotionInterrupted if f > 0 and self.lifecycle.physical else RuntimeError
             # Taeuk's existing joint/singularity margins apply in both modes.
-            reason = self.watch.stop_reason(self.watch.margins(q, model))
+            margins = self.watch.margins(q, model)
+            reason = self.watch.stop_reason(margins)
+
             if reason:
-                raise RuntimeError(f"{side}: {reason}")
+                joint_margin, joint = margins[3], margins[4]
+
+                other_reason = self.watch.stop_reason(
+                    (*margins[:3], float("inf"), joint)
+                )
+
+                if (
+                    recovery_hold
+                    and other_reason is None
+                    and 0. < joint_margin
+                        < self.watch.s.joint_limit_stop_deg
+                ):
+                    hold_reason = (
+                        f"J{joint} margin={joint_margin:.6f} deg "
+                        f"< {self.watch.s.joint_limit_stop_deg:g} deg"
+                    )
+                else:
+                    raise error(f"{side}: {reason}")
+
             p, _ = model.tcp(q)
             if np.max(np.abs(q - st.home_q)) > self.profile.joint_travel_deg + 1e-8:
-                raise RuntimeError(f"{side}: outside commissioning envelope (joint travel)")
+                raise error(f"{side}: outside commissioning envelope (joint travel)")
             if (self.workspace_mode == "commissioning"
                     and np.linalg.norm(p + st.bias - st.home) > self.profile.travel_mm + 1e-8):
-                raise RuntimeError(f"{side}: outside commissioning envelope (Cartesian radius)")
-            self._check_workspace(side, p + st.bias, "sampled FK TCP")
+                raise error(f"{side}: outside commissioning envelope (Cartesian radius)")
+            self._check_workspace(side, p + st.bias, "sampled FK TCP", proposed=f > 0)
+
+        return hold_reason
 
     def _validated_increment(self, side, obs, target, dq_ref=None):
         # A planned increment starts at the controller reference; MuJoCo
         # must instead sweep from the measured joints to the predicted end.
         q_ref, tcp_ref = reference_state(obs, required=self.lifecycle.physical)
         target = vector(target, 3)
-        self._check_workspace(side, target, "proposed TCP")
+        self._check_workspace(side, target, "proposed TCP", proposed=True)
         self._check_workspace(side, tcp_ref[:3], "reference TCP")
         if (np.linalg.norm(target - tcp_ref[:3]) > self.profile.lead_mm + 1e-8
                 or np.linalg.norm(target - obs.tcp[:3]) > self.profile.lead_mm + 1e-8):
-            raise RuntimeError(f"{side}: excessive target lead")
+            raise (MotionInterrupted if self.lifecycle.physical else RuntimeError)(f"{side}: excessive target lead")
         if dq_ref is None:
             # The target is frozen for this cycle. Recompute only its
             # prediction from the refreshed reference, without advancing
             # the mapper, acceleration state or target a second time.
             dq_ref = self._model(side).predict(q_ref, target - tcp_ref[:3], dyaw_deg=0.0)
         dq_ref = vector(dq_ref, 6)
-        if np.any(np.abs(dq_ref) > self.limits.max_dq_deg + 1e-9):
-            raise RuntimeError(f"{side}: excessive reference joint increment")
+        over = np.flatnonzero(
+            np.abs(dq_ref) > self.limits.max_dq_deg + 1e-9
+        )
+        if over.size:
+            details = ", ".join(
+                f"J{j+1}: predicted={dq_ref[j]:+.6f} deg, "
+                f"cap={self.limits.max_dq_deg[j]:.6f} deg"
+                for j in over
+            )
+
+            raise (
+                MotionInterrupted
+                if self.lifecycle.physical
+                else RuntimeError
+            )(
+                f"{side}: excessive reference joint increment "
+                f"({details}); "
+                f"reference lead="
+                f"{np.linalg.norm(target-tcp_ref[:3]):.3f} mm; "
+                f"tracking={obs.health.tracking_error_deg:.6f} deg"
+            )
         measured_increment = q_ref + dq_ref - obs.q
         if obs.q_ref is not None:
             self._check_pose(side, replace(obs, q=q_ref, tcp=tcp_ref), dq_ref)
         self._check_pose(side, obs, measured_increment)
         return measured_increment
 
-    def _refresh_dispatch(self, original, previous, refreshed, pending, moving):
+    def _refresh_dispatch(self, original, previous, refreshed, pending, moving,
+                          *, increments_out=None):
         changed = False
         for side in SIDES:
             before, after = previous[side], refreshed[side]
-            check_observation(side, after, self.clock())
+            self._check_feedback(side, after)
+            if side in self.startup_anchors:
+                self._verify_startup(side, after, self.startup_anchors[side])
             self._check_workspace(side, after.tcp[:3], "refreshed TCP")
             q0, tcp0 = reference_state(before, required=True)
             q1, tcp1 = reference_state(after, required=True)
@@ -975,11 +1871,43 @@ class DirectLoop:
             # Include both proposals, even if one was already submitted in
             # this cycle. Never reuse a sweep seeded at the old measured pose.
             self._check_clearance(refreshed, increments)
+            if increments_out is not None:
+                increments_out.clear()
+                increments_out.update(increments)
         return changed
 
-    def _late(self, started, sides):
+    def _dispatch_pair(self, pending, validated, leader_frame):
+        # All targets, RPYs and timestamps are frozen on the main thread.
+        commands = {s: (pending[s].copy(), self.state[s].rpy.copy()) for s in SIDES}
+        received = tuple(validated[s].received for s in SIDES)
+        previous = {s: self.last_send[s] for s in SIDES}
+        def submit(side, cancel):
+            wall = time.perf_counter()
+            def guard():
+                now = self.clock()
+                ages = [now-t for t in received]
+                if (cancel.is_set() or not all(0 <= a <= MAX_AGE for a in ages)
+                        or not 0 <= now-leader_frame.t_mono <= MAX_AGE
+                        or any(now-t > self.max_gap_s for t in previous.values())):
+                    raise RuntimeError("paired dispatch cancelled or timing/freshness expired")
+                return now, max(ages)
+            started, age = self.lifecycle.send(
+                side, *commands[side], before=guard)
+            return started, age, time.perf_counter()-wall
+        results, errors = self.lifecycle.run_pair(submit, self.max_submission_s)
+        for side, (started, age, duration) in results.items():
+            self.last_gap[side] = started - previous[side]
+            self.last_send[side] = started
+            self.last_send_pair_age[side] = age
+            self.commands += 1
+            if duration > self.max_submission_s:
+                errors.append(f"{side}: paired submission exceeded upstream limit")
+        if errors:
+            raise RuntimeError("paired dispatch failed: " + "; ".join(errors))
+
+    def _late(self, sides):
         now = self.clock()
-        return any(now - self.last_send.get(s, started) > self.max_gap_s for s in sides)
+        return any(s in self.last_send and now - self.last_send[s] > self.max_gap_s for s in sides)
 
     def _count_late(self):
         self.late_cycles += 1
@@ -1013,10 +1941,16 @@ class DirectLoop:
         if self.lifecycle.fault:
             raise RuntimeError(f"latched fault: {self.lifecycle.fault}")
         started = self.clock() if cycle_started is None else cycle_started
+        self.last_motion_profile = dict(
+            plan_s=0., geom_s=0., geom_calls=0,
+            geom_max_dq=0., refresh_s=0., guarded=0
+        )
         self.last_proposed = {}
         self.last_pressed = None
         self.last_gate = "n/a"
+        self.last_dispatch_mode = "serial"
         self.clearance_status = "NOT EVALUATED"
+        self._geometry_cache.clear()
         try:
             self._cycle_models = {s: cycle_fk_model(self.models[s]) for s in SIDES}
             pressed = self._check_frame(frame)
@@ -1033,22 +1967,31 @@ class DirectLoop:
                     raise RuntimeError("physical dispatch requires fresh clutch and telemetry reread")
                 self.lifecycle.observe(observations)
             for side in SIDES:
-                check_observation(side, observations[side], self.clock())
+                self._check_feedback(side, observations[side])
+            if self.lifecycle.physical and self._wait_for_release(pressed, observations, latest):
+                self.leader_watch.record_ok(0.)
+                return
+            for side in SIDES:
                 if not pressed[side]:
                     self._release(side, observations[side])
             pending = {}
             increments = {}
+            starting = []
             moving = set(self.lifecycle.active)
-            if self.lifecycle.physical and not moving.issubset(self.last_send):
-                raise RuntimeError("active stream lacks last successful submission")
-            late = self.lifecycle.physical and self._late(started, moving)
+            if self.lifecycle.physical:
+                moving = set(self.last_send)
+                if self.lifecycle.active != moving.union(self.startup_anchors):
+                    raise RuntimeError("stream state lacks startup anchor or successful submission")
+                for side, anchor in self.startup_anchors.items():
+                    self._verify_startup(side, observations[side], anchor)
+            late = self.lifecycle.physical and self._late(moving)
             if late:
                 self._count_late()
             for index, side in enumerate(SIDES):
                 st, obs = self.state[side], observations[side]
                 q_ref, tcp_ref = reference_state(obs, required=self.lifecycle.physical)
                 # Idle measured state still has to be valid.
-                if side not in self.lifecycle.active:
+                if side not in moving:
                     self._check_pose(side, obs, np.zeros(6))
                 if side not in self.selected:
                     continue  # Monitor peer state, but never map or plan it.
@@ -1083,13 +2026,56 @@ class DirectLoop:
                 if side not in self.lifecycle.active:
                     if np.linalg.norm(st.goal - tcp_ref[:3]) < 0.3:
                         continue
+                    if self.lifecycle.physical:
+                        starting.append(side)
+                        continue
                     st.target = tcp_ref[:3].copy()
                     st.previous = np.zeros(3)
-                candidate = plan_candidate(
-                    st.target, st.goal, tcp_ref[:3], q_ref, self._model(side),
-                    st.workspace, self.limits, self.watch, st.previous, self.profile.lead_mm,
+                plan_started = time.perf_counter()
+
+                try:
+                    if self.workspace_mode == "expanded":
+                        candidate = bounded_expanded_candidate(
+                            st.target, st.goal,
+                            tcp_ref[:3], q_ref, self._model(side),
+                            st.workspace, self.limits,
+                            self.watch, st.previous,
+                            self.profile.lead_mm,
+                            EXPANDED_LOWER_MM,
+                            EXPANDED_UPPER_MM
+                        )
+                    else:
+                        candidate = plan_candidate(
+                            st.target, st.goal,
+                            tcp_ref[:3], q_ref, self._model(side),
+                            st.workspace, self.limits,
+                            self.watch, st.previous,
+                            self.profile.lead_mm
+                        )
+                finally:
+                    self.last_motion_profile["plan_s"] += (
+                        time.perf_counter()-plan_started
+                    )
+
+                flags = getattr(
+                    getattr(candidate, "plan", None),
+                    "flags", {}
                 )
+
+                if flags.get("direct_guard", False):
+                    self.last_motion_profile["guarded"] += 1
                 if candidate.reason:
+                    if self.lifecycle.physical and (
+                        getattr(getattr(candidate, "plan", None), "stop", None) == candidate.reason
+                        or candidate.reason in (
+                            "Approved Cartesian lead exceeded",
+                            "Approved joint lead exceeded",
+                            "No bounded target on planned segment",
+                            "Guarded target would exceed acceleration cap",
+                            "Guarded target would exceed speed cap"
+                        )
+                    ):
+                        raise MotionInterrupted(f"{side}: {candidate.reason}")
                     raise RuntimeError(f"{side}: {candidate.reason}")
                 target, dq = vector(candidate.target, 3), vector(candidate.dq, 6)
                 self.last_proposed[side] = target.copy()
@@ -1097,7 +2083,14 @@ class DirectLoop:
                 increments[side] = self._validated_increment(side, obs, target, dq)
             if self.lifecycle.physical and not moving.issubset(pending):
                 raise RuntimeError("active stream has no validated target")
-            self._check_clearance(observations, increments)
+            paired = (
+                self.paired_dispatch and self.lifecycle.physical and not late
+                and moving == set(SIDES) == set(pending)
+                and not self.startup_anchors and not self.lifecycle.stopping
+                and callable(getattr(self.clearance, "pair_separated", None))
+            )
+            if not paired:
+                self._check_clearance(observations, increments)
             # Evaluate both proposals before recording either. Read the clutch
             # again to avoid dispatching after a release during planning.
             if latest is not None:
@@ -1105,70 +2098,139 @@ class DirectLoop:
                 self.last_pressed = current.copy()
                 check_selected_clutches(current, self.selected)
                 if current != pressed:
+                    if self.lifecycle.physical:
+                        raise MotionInterrupted("clutch changed; proposals discarded")
                     self.last_gate = "HOLD (clutch changed; proposals discarded)"
                     for side in SIDES:
                         if not current[side]:
                             self._release(side, observations[side])
                     return
-            for side in SIDES:
-                check_observation(side, observations[side], self.clock())
-            if not self.lifecycle.physical and enforce_deadline and self.clock() - started > PERIOD:
-                raise RuntimeError("20 ms recording cycle deadline exceeded")
-            if self.lifecycle.physical and not late and self._late(started, pending):
-                pending = self._freeze_pending(pending, moving, observations)
-                late = True
+            # The initial snapshot was fresh when planning started.
+            # Physical proposals use the fresh paired feedback below.
+            if not self.lifecycle.physical or not pending:
+                for side in SIDES:
+                    self._check_feedback(side, observations[side])
+            if (not self.lifecycle.physical and enforce_deadline
+                    and self.clock() - started > self.record_deadline_s):
+                raise RuntimeError(
+                    f"{self.record_deadline_s*1000:g} ms recording cycle deadline exceeded"
+                )
+            # Late holds must also use freshly validated feedback.
             validated = observations
             sent = set()
+            if paired:
+                # One final paired snapshot, before EITHER command.
+                refreshed = latest_observations()
+                self.lifecycle.observe(refreshed)
+                started_refresh = time.perf_counter()
+                try:
+                    changed = self._refresh_dispatch(
+                        observations, observations, refreshed, pending, moving,
+                        increments_out=increments)
+                    if not changed:
+                        self._check_clearance(refreshed, increments)
+                    # Extra conservative model check for independent progress.
+                    separated = self.clearance.pair_separated(refreshed, increments)
+                finally:
+                    self.last_motion_profile["refresh_s"] += (
+                        time.perf_counter()-started_refresh)
+                validated = refreshed
+                last_frame = latest()
+                current = self._check_frame(last_frame)
+                self.last_pressed = current.copy()
+                check_selected_clutches(current, self.selected)
+                if current != pressed:
+                    raise MotionInterrupted("clutch changed before paired dispatch")
+                for peer in SIDES:
+                    self._check_feedback(peer, validated[peer])
+                if separated and not self._late(moving):
+                    self._dispatch_pair(pending, validated, last_frame)
+                    self.last_dispatch_mode = "paired"
+                    sent.update(pending)
+                else:
+                    self.last_dispatch_mode = "serial-fallback"
             for side in tuple(pending):
-                if side not in pending:
+                if side not in pending or side in sent:
                     continue
-                self.lifecycle.begin(side)
+                if not self.lifecycle.physical:
+                    self.lifecycle.begin(side)
                 if self.lifecycle.physical:
                     # Recheck freshness and clutch before EACH actual submission.
                     current = self._check_frame(latest())
                     self.last_pressed = current.copy()
                     check_selected_clutches(current, self.selected)
                     if current != pressed:
-                        raise RuntimeError("clutch changed during physical dispatch")
+                        raise MotionInterrupted("clutch changed during physical dispatch")
                     refreshed = latest_observations()
                     self.lifecycle.observe(refreshed)
-                    changed = self._refresh_dispatch(observations, validated, refreshed, pending, moving)
+                    refresh_started = time.perf_counter()
+
+                    try:
+                        changed = self._refresh_dispatch(
+                            observations, validated, refreshed,
+                            pending, moving
+                        )
+                    finally:
+                        self.last_motion_profile["refresh_s"] += (
+                            time.perf_counter()-refresh_started
+                        )
                     validated = refreshed
                     if changed:
                         current = self._check_frame(latest())
                         self.last_pressed = current.copy()
                         check_selected_clutches(current, self.selected)
                         if current != pressed:
-                            raise RuntimeError("clutch changed during physical revalidation")
+                            raise MotionInterrupted("clutch changed during physical revalidation")
                     for peer in SIDES:
-                        check_observation(peer, validated[peer], self.clock())
+                        self._check_feedback(peer, validated[peer])
                     remaining = set(pending) - sent
-                    if not late and self._late(started, remaining):
-                        if side not in moving:
-                            raise RuntimeError("send-gap exceeded during startup dispatch")
+                    if not late and self._late(remaining):
                         pending = self._freeze_pending(pending, moving, validated, sent)
                         late = True
                         current = self._check_frame(latest())
                         self.last_pressed = current.copy()
                         check_selected_clutches(current, self.selected)
                         if current != pressed:
-                            raise RuntimeError("clutch changed during late hold validation")
+                            raise MotionInterrupted("clutch changed during late hold validation")
                         for peer in SIDES:
-                            check_observation(peer, validated[peer], self.clock())
+                            self._check_feedback(peer, validated[peer])
+                        if side not in pending:
+                            continue  # Prepared arm waits for the next on-time cycle.
                 target = pending[side]
                 send_started = self.clock()
-                if self.lifecycle.physical and not late and self._late(started, set(pending)-sent):
-                    raise RuntimeError("send-gap exceeded immediately before dispatch")
-                self.lifecycle.send(side, target, self.state[side].rpy)
                 if self.lifecycle.physical:
+                    ages = {
+                        p: send_started - validated[p].received
+                        for p in SIDES
+                    }
+                    for peer, age in ages.items():
+                        if not 0 <= age <= MAX_AGE:
+                            raise RuntimeError(f"{peer}: stale controller telemetry")
+                    if not late and self._late(set(pending)-sent):
+                        raise MotionInterrupted("send-gap exceeded immediately before dispatch; proposals discarded")
+                self.lifecycle.send(side, target, self.state[side].rpy)
+
+                if self.record_timing_enabled:
+                    now = self.clock()
+                    last = self.record_last_send.get(side)
+                    if last is not None:
+                        gap = now - last
+                        self.record_gap_count += 1
+                        self.record_gap_max_s = max(self.record_gap_max_s, gap)
+                        self.record_gap_misses += int(gap > self.record_deadline_s)
+                    self.record_last_send[side] = now
+
+                if self.lifecycle.physical:
+                    self.last_send_pair_age[side] = max(ages.values())
                     previous_send = self.last_send.get(side)
                     if previous_send is not None:
                         self.last_gap[side] = send_started - previous_send
                     self.last_send[side] = send_started
+                    self.startup_anchors.pop(side, None)
                 moving.add(side)
                 sent.add(side)
                 self.commands += 1
-                if self.lifecycle.physical and self.clock()-send_started > self.max_gap_s:
+                if self.lifecycle.physical and self.clock()-send_started > self.max_submission_s:
                     raise RuntimeError("physical submission exceeded configured send gap")
             if self.lifecycle.physical and not late:
                 self.late_cycles = 0
@@ -1178,11 +2240,31 @@ class DirectLoop:
                 st.previous = target - st.target
                 st.target = target.copy()
             self.cycles += 1
-            self.last_gate = ("SUBMITTED (joint-box and geometry checked)" if self.lifecycle.physical
+            self.last_gate = ("SUBMITTED (joint limits and geometry checked)" if self.lifecycle.physical
                               else "ACCEPTED (geometry checked)" if self.clearance is not None
                               else "ACCEPTED (planner only)") if pending else "n/a"
             if late:
                 self.last_gate = "HOLD (late send gap; unsent targets frozen and revalidated)"
+            if self.lifecycle.physical and starting and not late:
+                self._prepare_starting(starting, observations, pressed, latest, latest_observations)
+                if not pending and self.startup_anchors:
+                    self.last_gate = "HOLD (stream prepared; awaiting first validated proposal)"
+            self.leader_watch.record_ok(0.)
+        except StaleLeaderFrame as exc:
+            if not self.lifecycle.physical:
+                self.last_gate = f"REJECTED: {exc}"
+                self.rejected_cycles += 1
+                self.lifecycle.trip(exc)
+                raise
+            self.pause_stale_leader(exc, observations)
+        except MotionInterrupted as exc:
+            if not self.lifecycle.physical:
+                self.last_gate = f"REJECTED: {exc}"
+                self.rejected_cycles += 1
+                self.lifecycle.trip(exc)
+                raise
+            self._interrupt(exc)
+            self.leader_watch.record_ok(0.)
         except BaseException as exc:
             self.last_gate = f"REJECTED: {exc}"
             self.rejected_cycles += 1
@@ -1203,13 +2285,16 @@ class ReadOnlyPair:
         self.stop = threading.Event()
         self.lock = threading.Lock()
         self.samples, self.errors = {}, {}
+        self.reviewed_history = None
+        self.history_acknowledged = False
+        self.session_faults = {}
         self.threads = [
             threading.Thread(target=self._read, args=(s, factory, ips[s]), daemon=True)
             for s in SIDES
         ]
 
     def _read(self, side, factory, ip):
-        from dasl_rb5_sim.hardware.cb06_health import assess_cb06
+        from dasl_rb5_sim.hardware.cb06_health import assess_cb06, strict_int
         channel = None
         try:
             channel = factory(ip, 5001)
@@ -1223,9 +2308,10 @@ class ReadOnlyPair:
                 obs = Observation(vector(d.jnt_ang, 6), vector(d.tcp_pos, 6),
                                   received, assess_cb06(d, active=self.physical),
                                   vector(d.jnt_ref, 6), int(d.robot_state), float(d.default_speed),
-                                  tcp_ref=vector(d.tcp_ref, 6))
-                with self.lock:
-                    self.samples[side] = obs
+                                  tcp_ref=vector(d.tcp_ref, 6),
+                                  collision_history=(strict_int(
+                                      d.op_stat_self_collision, "op_stat_self_collision") >> 2) & 3)
+                self._store(side, obs)
                 self.stop.wait(0.005)
         except Exception as exc:
             with self.lock:
@@ -1234,17 +2320,78 @@ class ReadOnlyPair:
             if channel is not None:
                 channel.close()
 
+    def _store(self, side, obs):
+        with self.lock:
+            if self.reviewed_history is not None:
+                expected = self.reviewed_history[side]
+                if obs.collision_history != expected:
+                    self.session_faults.setdefault(
+                        side, f"collision history changed {expected} -> {obs.collision_history}")
+                checked = reviewed_history_view(obs, expected)
+                if not checked.health.ok:
+                    self.session_faults.setdefault(
+                        side, f"controller fault {checked.health.reasons}")
+            self.samples[side] = obs
+
+    def _check_review_snapshot(self, samples, expected, baseline=None):
+        now = time.monotonic()
+        for side in SIDES:
+            obs = samples[side]
+            if obs.collision_history != expected[side]:
+                raise RuntimeError(f"{side}: collision history changed")
+            check_observation(side, reviewed_history_view(obs, expected[side]), now)
+            if obs.robot_state != 1:
+                raise RuntimeError(f"{side}: controller not idle")
+            if baseline is not None and max(
+                np.max(np.abs(obs.q-baseline[side].q)),
+                np.max(np.abs(obs.q_ref-baseline[side].q_ref)),
+            ) > .05:
+                raise RuntimeError(f"{side}: pose changed during collision review")
+
+    def begin_collision_review(self, *, recording_only=False):
+        """Capture the exact codes and pose while monitoring all new faults."""
+        with self.lock:
+            if (self.physical == recording_only
+                    or self.reviewed_history is not None or self.errors):
+                raise RuntimeError("collision review unavailable")
+            samples = dict(self.samples)
+            expected = {s: samples[s].collision_history for s in SIDES}
+            self._check_review_snapshot(samples, expected)
+            self.reviewed_history = expected
+            return samples
+
+    def complete_collision_review(self, baseline, *, confirmed):
+        with self.lock:
+            if (not confirmed or self.reviewed_history is None
+                    or self.history_acknowledged or self.session_faults or self.errors):
+                raise RuntimeError("collision review not confirmed or feedback changed")
+            self._check_review_snapshot(self.samples, self.reviewed_history, baseline)
+            self.history_acknowledged = True
+
+    def recording_history_snapshot(self):
+        """Expose retained history as advisory in a non-command session only."""
+        if self.physical:
+            raise RuntimeError("recording history snapshot requires recording-only mode")
+        baseline = self.begin_collision_review(recording_only=True)
+        self.complete_collision_review(baseline, confirmed=True)
+        return self.latest()
+
     def start(self):
         for t in self.threads:
             t.start()
 
-    def latest(self, wait=False):
+    def latest(self, wait=False, *, for_shutdown=False):
         deadline = time.monotonic() + (2.0 if wait else 0.0)
         while True:
             with self.lock:
                 if self.errors:
                     raise RuntimeError(f"CB06 read failure: {self.errors}")
+                if self.session_faults and not for_shutdown:
+                    raise RuntimeError(f"CB06 session fault: {self.session_faults}")
                 if set(self.samples) == set(SIDES):
+                    if self.history_acknowledged:
+                        return {s: reviewed_history_view(o, self.reviewed_history[s])
+                                for s, o in self.samples.items()}
                     return dict(self.samples)
             if time.monotonic() >= deadline:
                 raise RuntimeError("no fresh paired feedback")
@@ -1301,7 +2448,7 @@ def load_live(profile, leader_port="/dev/rby1_leader_arm", *,
                            wrist=wrists[side]), p.copy(), R[side], leader_to_world=L)
     def idle(side, angles):
         update_leader_filter(filters[side], wrists[side], angles)
-    clearance = HeadlessClearance(R) if physical or check_clearance else None
+    clearance = HeadlessClearance(R) if physical or check_clearance or workspace == "expanded" else None
     return (settings, models, Watch(settings.safety), limits,
             workspace_factory(R, profile, workspace), hand, idle,
             ReadOnlyPair(CompleteChannel, ARM_IPS, physical=physical),
@@ -1326,7 +2473,7 @@ def diagnostic_lines(loop, observations, receipt, cycle_ms):
         displacement = "n/a" if p is None else f"{np.linalg.norm(p-st.home):.3f} mm"
         tracking = "n/a" if obs is None else f"{obs.health.tracking_error_deg:.3f} deg"
         age = "n/a" if obs is None else f"{(receipt-obs.received)*1000:.1f} ms"
-        gate = ("n/a" if p is None and loop.last_gate in ("ACCEPTED (planner only)", "ACCEPTED (geometry checked)", "SUBMITTED (joint-box and geometry checked)")
+        gate = ("n/a" if p is None and loop.last_gate in ("ACCEPTED (planner only)", "ACCEPTED (geometry checked)", "SUBMITTED (joint limits and geometry checked)")
                 else loop.last_gate)
         selection = "selected" if side in loop.selected else "monitor-only"
         if side not in loop.selected and not loop.lifecycle.fault:
@@ -1335,11 +2482,19 @@ def diagnostic_lines(loop, observations, receipt, cycle_ms):
         physical_status = ("ENABLED (SDK submissions)" if physical else "DISABLED (recording only)")
         clearance = loop.clearance_status
         if physical:
-            clearance += " | LAB JOINT BOX"
+            clearance += " | CONFIGURED JOINT LIMITS"
+        phase = ("STOPPING" if physical and side in loop.lifecycle.stopping else
+                 "WAIT_RELEASE" if loop.latches[side].latched else
+                 "PREPARED" if side in loop.startup_anchors else
+                 "STREAMING" if side in loop.lifecycle.active else "IDLE")
         backend = loop.lifecycle.backends.get(side)
         count = backend.counts["send"] if backend else 0
         gap = loop.last_gap.get(side)
         gap_text = "n/a" if gap is None else f"{gap*1000:.2f} ms"
+        send_age = loop.last_send_pair_age.get(side)
+        send_age_text = "n/a" if send_age is None else f"{send_age*1000:.1f} ms"
+        timing = loop.last_motion_profile
+
         # Compare controller-reported and proposed in the same base frame.
         yield (f"[DIAG] arm={active} side={side} mode={loop.arm} selection={selection} clutch: {clutch} | "
                f"measured_tcp={array(None if obs is None else obs.tcp[:3])} "
@@ -1347,7 +2502,16 @@ def diagnostic_lines(loop, observations, receipt, cycle_ms):
                f"tracking={tracking} | gate={gate} | clearance={clearance} | "
                f"transmission={physical_status} | telemetry_age={age} "
                f"cycle={cycle_ms:.2f} ms | send_gap={gap_text} | "
-               f"late_cycles={loop.late_cycles} | records={count}")
+               f"plan_ms={1000*timing['plan_s']:.2f} | "
+               f"geom_ms={1000*timing['geom_s']:.2f} | "
+               f"geom_calls={timing['geom_calls']} | "
+               f"geom_max_dq={timing['geom_max_dq']:.3f} deg | "
+               f"refresh_total_ms={1000*timing['refresh_s']:.2f} | "
+               f"guarded={timing['guarded']} | "
+               f"last_send_pair_age={send_age_text} | "
+               f"dispatch={loop.last_dispatch_mode} | "
+               f"late_cycles={loop.late_cycles} | records={count} | phase={phase} | "
+               f"collision_history={obs.collision_history if obs is not None else 'n/a'}")
 
 
 class DiagnosticOutput:
@@ -1378,11 +2542,17 @@ class DiagnosticOutput:
         self.thread.join(timeout=1.0)
 
 
-def stream_events(before, loop):
+def stream_events(before, loop, before_sent=()):
     after = loop.lifecycle.active
-    transport = "physical" if loop.lifecycle.physical else "recording only"
+    physical = loop.lifecycle.physical
+    transport = "physical" if physical else "recording only"
     for side in SIDES:
-        if side in after and side not in before:
+        if physical:
+            if side in loop.startup_anchors and side not in before:
+                yield f"{side.upper()} STREAM PREPARED (no servo target sent)"
+            if side in loop.last_send and side not in before_sent:
+                yield f"{side.upper()} CARTESIAN STREAM START ({transport})"
+        elif side in after and side not in before:
             yield f"{side.upper()} CARTESIAN STREAM START ({transport})"
         if side in before and side not in after:
             yield f"{side.upper()} HOLD ({transport}; stop requested)"
@@ -1390,9 +2560,24 @@ def stream_events(before, loop):
 
 def live(profile, debug_hz=5.0, leader_port="/dev/rby1_leader_arm", *,
          arm="both", physical=False, workspace="rectangular",
-         check_clearance=False):
+         check_clearance=False, dual_send_gap_ms=None, record_timing=None,
+         paired_dispatch=False):
 
     selected_sides(arm)
+    if paired_dispatch and (not physical or arm != "both"):
+        raise ValueError("paired dispatch candidate requires physical dual mode")
+
+    if record_timing is not None and (
+        physical or arm != "both" or not check_clearance
+        or not isinstance(profile, ReferenceProfile)
+    ):
+        raise ValueError(
+            "custom recording timing requires Taeuk, both arms, clearance, no transmit"
+        )
+
+    record_period, record_deadline = recording_timing(record_timing)
+    if dual_send_gap_ms is not None and (not physical or arm != "both"):
+        raise ValueError("dual send gap requires physical dual-arm selection")
 
     if physical:
         print(
@@ -1407,12 +2592,16 @@ def live(profile, debug_hz=5.0, leader_port="/dev/rby1_leader_arm", *,
         workspace=workspace,
         check_clearance=check_clearance,
     )
-    print_profile(profile, limits, physical=physical, workspace=workspace, clearance=clearance is not None, settings=settings)
+    print_profile(profile, limits, physical=physical, workspace=workspace,
+                  clearance=clearance is not None, settings=settings,
+                  arm=arm, dual_send_gap_ms=dual_send_gap_ms,
+                  record_timing=record_timing)
     print(f"Arm selection: {arm.upper()} | both followers monitored")
     loop = None
     lifecycle = None
     output = None
     worst = 0.
+    record_cycles = record_nominal_misses = 0
     try:
         print(f"Opening RB-Y1 leader: {leader_port}", flush=True)
         leader.open()
@@ -1421,9 +2610,32 @@ def live(profile, debug_hz=5.0, leader_port="/dev/rby1_leader_arm", *,
         print(f"RB-Y1 connected: frame {first.seq}", flush=True)
         pair.start()
         startup = pair.latest(wait=True)
+        if physical:
+            review = pair.begin_collision_review()
+            retained = {s: o.collision_history for s, o in review.items()
+                        if o.collision_history}
+            if retained:
+                print(f"[DIAG] Historical CB06 collision codes: {retained}")
+                print("No current fault reported in the review snapshot.")
+
+            # This preview is for read-only preflight only.
+            # The session remains unacknowledged until ARM.
+            startup = {
+                side: reviewed_history_view(obs, obs.collision_history)
+                for side, obs in review.items()
+            }
+        elif any(o.collision_history for o in startup.values()):
+            startup = pair.recording_history_snapshot()
+            print("[DIAG] Recording-only historical CB06 collision codes: "
+                  + str({s: o.collision_history for s, o in startup.items()
+                         if o.collision_history}))
+            print("[DIAG] Historical codes retained; current faults and "
+                  "history changes still rejected. No command channels.")
         # Complete read-only preflight before opening selected command channels.
         loop = DirectLoop(settings, models, watch, limits, startup,
-                          ws, hand, idle, profile=profile, arm=arm, workspace=workspace, clearance=clearance)
+                          ws, hand, idle, profile=profile, arm=arm,
+                          workspace=workspace, clearance=clearance,
+                          record_timing=record_timing)
         if physical:
             from dasl_rb5_sim._teleop.rb5 import RB5
             from dasl_rb5_sim.hardware.tcp_config import ARM_IPS
@@ -1438,9 +2650,10 @@ def live(profile, debug_hz=5.0, leader_port="/dev/rby1_leader_arm", *,
             for side in SIDES:
                 print(f"  {side.upper()} joints={np.round(startup[side].q,3)} "
                       f"FK residual={np.linalg.norm(loop.state[side].bias):.2f} mm")
-            if input("Confirm selected arms, startup poses, clear workspace and physical stop readiness. Type ARM: ") != "ARM":
+            if not confirm_physical_startup(pair, review):
                 print("Cancelled; no hardware commands sent.")
                 return
+
             refreshed = pair.latest()
             for side in SIDES:
                 check_observation(side, refreshed[side], time.monotonic())
@@ -1464,7 +2677,11 @@ def live(profile, debug_hz=5.0, leader_port="/dev/rby1_leader_arm", *,
             )
             loop = DirectLoop(settings, models, watch, limits, current,
                               ws, hand, idle, profile=profile, arm=arm, lifecycle=lifecycle,
-                              workspace=workspace, clearance=clearance)
+                              workspace=workspace, clearance=clearance,
+                              dual_send_gap_ms=dual_send_gap_ms)
+            loop.paired_dispatch = paired_dispatch
+            if paired_dispatch:
+                print("Paired dispatch candidate: enabled; conservative serial fallback")
             if any(loop._check_frame(leader.latest()).values()):
                 raise RuntimeError("clutch pressed during arming")
         print("===== DASL DIRECT PHYSICAL CARTESIAN TELEOP =====")
@@ -1481,18 +2698,33 @@ def live(profile, debug_hz=5.0, leader_port="/dev/rby1_leader_arm", *,
         else:
             print(f"Release both clutches, then use only the {arm.upper()} clutch. "
                   "Unselected clutch triggers a latched fault. Ctrl+C exits.", flush=True)
+        from dasl_rb5_sim.inputs.leader_hardware import LeaderStaleError
+        def latest_leader():
+            try:
+                return leader.latest()
+            except LeaderStaleError as exc:
+                if not physical:
+                    raise
+                raise StaleLeaderFrame(str(exc)) from exc
+
         output = DiagnosticOutput()
         next_tick = time.monotonic()
         next_status = next_tick
         while True:
             started = time.monotonic()
             before = loop.lifecycle.active.copy()
+            before_sent = set(loop.last_send)
+            before_interruptions = loop.interruption_count
             observations = {}
             try:
-                frame = leader.latest()
                 observations = pair.latest()
-                loop.cycle(frame, observations, leader.latest,
-                           latest_observations=pair.latest, cycle_started=started)
+                try:
+                    frame = latest_leader()
+                except StaleLeaderFrame as exc:
+                    loop.pause_stale_leader(exc, observations)
+                else:
+                    loop.cycle(frame, observations, latest_leader,
+                               latest_observations=pair.latest, cycle_started=started)
             except BaseException as exc:
                 # Acquisition can fail before cycle() is entered.
                 if loop.lifecycle.fault is None:
@@ -1504,6 +2736,11 @@ def live(profile, debug_hz=5.0, leader_port="/dev/rby1_leader_arm", *,
                     loop.lifecycle.trip(exc)
                 if not isinstance(exc, KeyboardInterrupt):
                     now = time.monotonic()
+                    if record_timing is not None:
+                        elapsed = (now-started)*1000
+                        worst = max(worst, elapsed)
+                        record_cycles += 1
+                        record_nominal_misses += int(elapsed > record_period*1000)
                     for line in diagnostic_lines(loop, observations, now,
                                                  (now-started)*1000):
                         output.offer(line)
@@ -1512,14 +2749,25 @@ def live(profile, debug_hz=5.0, leader_port="/dev/rby1_leader_arm", *,
             now = time.monotonic()
             elapsed = (now-started)*1000
             worst = max(worst, elapsed)
-            for event in stream_events(before, loop):
+
+            if record_timing is not None:
+                record_cycles += 1
+                record_nominal_misses += int(elapsed > record_period*1000)
+
+            for event in stream_events(before, loop, before_sent):
                 output.offer(event)
+            if loop.interruption_count != before_interruptions:
+                output.offer(f"[DIAG] HOLD: {loop.last_interruption}; "
+                             "release both clutches after confirmed idle")
             if now >= next_status:
                 for line in diagnostic_lines(loop, observations, now, elapsed):
                     output.offer(line)
                 next_status = now + 1.0/debug_hz
             # Never catch up missed cycles with a burst of records.
-            next_tick = max(next_tick + PERIOD, now)
+            if record_timing is None:
+                next_tick = max(next_tick + PERIOD, now)
+            else:
+                next_tick = max(started + record_period, now)
             time.sleep(max(0., next_tick - time.monotonic()))
     except KeyboardInterrupt:
         print("Operator stopped.", flush=True)
@@ -1528,7 +2776,7 @@ def live(profile, debug_hz=5.0, leader_port="/dev/rby1_leader_arm", *,
         cleanup_errors = []
         if lifecycle is not None:
             try:
-                lifecycle.shutdown(pair.latest)
+                lifecycle.shutdown(lambda: pair.latest(for_shutdown=True))
                 print("[DIAG] Selected physical stops acknowledged; fresh idle verified.", flush=True)
             except BaseException as exc:
                 cleanup_errors.append(str(exc))
@@ -1555,6 +2803,19 @@ def live(profile, debug_hz=5.0, leader_port="/dev/rby1_leader_arm", *,
                   f"rejected_cycles={loop.rejected_cycles} transmitted={submitted} "
                   f"cycle_max={worst:.2f} ms dropped_status_lines={output.dropped if output else 0}",
                   flush=True)
+        if record_timing is not None and loop is not None:
+            print(
+                f"[DIAG] RECORD TIMING: "
+                f"period={record_period*1000:g} ms "
+                f"gap_threshold={record_deadline*1000:g} ms "
+                f"cycles={record_cycles} "
+                f"nominal_overruns={record_nominal_misses} "
+                f"max_cycle_ms={worst:.2f} "
+                f"record_gaps={loop.record_gap_count} "
+                f"gaps_over_threshold={loop.record_gap_misses} "
+                f"max_record_gap_ms={loop.record_gap_max_s*1000:.2f}",
+                flush=True
+            )
         print(f"Physical servo submissions reported successful: {submitted}", flush=True)
         if cleanup_errors and original_error is None:
             raise RuntimeError("; ".join(cleanup_errors))
@@ -1566,7 +2827,7 @@ class Regression(unittest.TestCase):
     def setUp(self):
         self.setup_profile(OperatingProfile())
 
-    def setup_profile(self, profile, settings_template=None, direction="x", *, arm="both", workspace="commissioning"):
+    def setup_profile(self, profile, settings_template=None, direction="x", *, arm="both", workspace="commissioning", dual_send_gap_ms=None):
         from dasl_rb5_sim._teleop.kinematics import RB5Model, zyx_from_rot
         from dasl_rb5_sim._teleop.safety import Watch
         from dasl_rb5_sim.hardware.tcp_config import verified_offset
@@ -1592,7 +2853,7 @@ class Regression(unittest.TestCase):
                 accel_mm_s2=250., lead_per_step=5., max_lag_mm=10.),
             yaw=SimpleNamespace(speed_deg_s=15., range_deg=90., max_lag_deg=5.),
             safety=SimpleNamespace(joint_speed_deg_per_cycle=[1.5]*6, joint_limit_deg=[360.]*6,
-                max_gap_s=.03, max_late_cycles=3,
+                max_gap_s=.03, max_late_cycles=3, max_leader_fails=3,
                 j5_slow_deg=20., j5_stop_deg=10., shoulder_slow_mm=50.,
                 shoulder_stop_mm=20., elbow_slow_deg=20., elbow_stop_deg=10.,
                 joint_limit_slow_deg=15., joint_limit_stop_deg=10., min_speed_scale=.1))
@@ -1631,7 +2892,8 @@ class Regression(unittest.TestCase):
         factory = workspace_factory(rotations, profile, workspace) if workspace == "rectangular" else lambda s,p: Range(p)
         self.loop = DirectLoop(cfg, self.models, Watch(cfg.safety), lim, self.obs,
             factory, lambda s,p: Hand(p, 1 if s == "left" else -1),
-            lambda *a: None, profile=profile, arm=arm, clock=lambda: self.now, workspace=workspace)
+            lambda *a: None, profile=profile, arm=arm, clock=lambda: self.now, workspace=workspace,
+            dual_send_gap_ms=dual_send_gap_ms)
 
     def frame(self, l=False, r=False, movement=0.):
         self.seq += 1
@@ -1741,10 +3003,11 @@ class Regression(unittest.TestCase):
             self.assertEqual(lifecycle.backends[peer].counts["begin"], 0)
             self.assertEqual(lifecycle.backends[peer].counts["send"], 0)
 
-    def physical_fixture(self, arm, profile=None, settings=None):
+    def physical_fixture(self, arm, profile=None, settings=None, *, dual_send_gap_ms=None):
         """Synthetic-only commissioning fixture; no real controller or file."""
         profile = profile or OperatingProfile()
-        self.setup_profile(profile, settings, arm=arm)
+        self.setup_profile(profile, settings, arm=arm,
+                           dual_send_gap_ms=dual_send_gap_ms)
         # Test-only envelope around synthetic measured joints. NEVER exported.
         spec = {
             "schema": 1, "approval_id": "MOCK TEST ONLY",
@@ -1793,6 +3056,7 @@ class Regression(unittest.TestCase):
         self.physical_step(*clutches)
         self.physical_step(*clutches)
         self.physical_step(*clutches,.1)
+        self.physical_step(*clutches,.1)  # First validated submission follows startup.
 
     def test_physical_modes_and_profiles_mocked(self):
         for arm in ("left","right","both"):
@@ -1972,6 +3236,128 @@ class Regression(unittest.TestCase):
         lc.trip("test end")
         self.assertTrue(all(b.stop_event.wait(1.) for b in self.mock_backends.values()))
 
+    def test_paired_independent_progress_bound(self):
+        from unittest.mock import patch
+        gate = HeadlessClearance.__new__(HeadlessClearance)
+        model = SimpleNamespace(
+            jnt_bodyid=np.arange(1,13),
+            body_parentid=np.array([0,0,1,2,3,4,5,0,7,8,9,10,11]),
+            geom_bodyid=np.array([6,12]),
+            geom_type=np.array([1,2]), geom_rbound=np.array([.05,.05]))
+        trial = SimpleNamespace(qpos=np.zeros(12),
+            geom_xpos=np.array([[1.,0.,0.],[2.,0.,0.]]),
+            xanchor=np.zeros((12,3)))
+        ids = dict(left=np.arange(6),right=np.arange(6,12))
+        gate.scene = SimpleNamespace(model=model,
+                                     data=SimpleNamespace(qpos=np.zeros(12)))
+        gate.bridge = SimpleNamespace(joint_ids=ids,qpos_addresses=ids)
+        gate.gate = SimpleNamespace(trial=trial,
+            pairs=[(0,1,.05,False,"Inter-arm clearance")])
+        gate.convert = np.radians
+        mj = SimpleNamespace(mjtGeom=SimpleNamespace(mjGEOM_BOX=1,mjGEOM_MESH=2),
+            mj_kinematics=lambda *a:None, mj_geomDistance=lambda *a:.25)
+        inc = {side:np.array([.5,0,0,0,0,0]) for side in SIDES}
+        with patch.dict(sys.modules, {"mujoco":mj}):
+            self.assertTrue(gate.pair_separated(self.obs,inc))
+            mj.mj_geomDistance = lambda *a:.051
+            self.assertFalse(gate.pair_separated(self.obs,inc))
+            mj.mj_geomDistance = lambda *a:.25
+            model.geom_type[0] = 999
+            self.assertFalse(gate.pair_separated(self.obs,inc))
+
+    def test_paired_fresh_snapshot_and_serial_fallback(self):
+        for separated in (True, False):
+            with self.subTest(separated=separated):
+                lc, old, fresh, frame = self.moving_samples("both", "right")
+                calls, reads = [], []
+                self.loop.max_gap_s = .050
+                self.loop.paired_dispatch = True
+                self.loop.clearance = SimpleNamespace(
+                    validate=lambda obs, inc: calls.append((obs, inc)),
+                    pair_separated=lambda *a: separated)
+                # Barrier proves that both workers can enter their SDK
+                # call before either returns; only for mock transports.
+                if separated:
+                    barrier = threading.Barrier(2, timeout=.5)
+                    for b in lc.backends.values():
+                        original = b.send_servo
+                        def send(xyz, rpy, original=original):
+                            barrier.wait()
+                            original(xyz, rpy)
+                        b.send_servo = send
+                n = self.loop.commands
+                try:
+                    self.loop.cycle(frame, old, latest=lambda: frame,
+                        latest_observations=lambda: reads.append(1) or fresh)
+                    self.assertEqual(self.loop.commands, n+2)
+                    self.assertEqual(len(calls), 1)
+                    self.assertEqual(len(reads), 1 if separated else 3)
+                    self.assertEqual(self.loop.last_dispatch_mode,
+                                     "paired" if separated else "serial-fallback")
+                    self.assertIs(calls[0][0], fresh)
+                finally:
+                    lc.trip("mock test complete")
+                    self.assertTrue(all(b.stop_event.wait(1.) for b in lc.backends.values()))
+
+    def test_paired_revalidation_rejects_stale_and_released(self):
+        for mode in ("stale", "clutch", "clearance"):
+            with self.subTest(mode=mode):
+                lc, old, fresh, frame = self.moving_samples("both", "right")
+                self.loop.paired_dispatch = True
+                n = self.loop.commands
+                def validate(obs, inc):
+                    if mode == "clearance":
+                        raise RuntimeError("mock clearance rejected")
+                def separation(*args):
+                    if mode == "stale":
+                        self.now += MAX_AGE+.001
+                    return True
+                self.loop.clearance = SimpleNamespace(validate=validate,
+                                                       pair_separated=separation)
+                reads = []
+                def leader():
+                    reads.append(1)
+                    if mode == "clutch" and len(reads)>1:
+                        return self.frame(False, True, .2)
+                    return SimpleNamespace(**{**vars(frame), "t_mono": self.now})
+                try:
+                    if mode == "clutch":
+                        self.loop.cycle(frame, old, latest=leader,
+                                        latest_observations=lambda:fresh)
+                        self.assertIn("HOLD", self.loop.last_gate)
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "stale|clearance"):
+                            self.loop.cycle(frame, old, latest=leader,
+                                            latest_observations=lambda:fresh)
+                    self.assertEqual(self.loop.commands, n)
+                finally:
+                    lc.trip("mock test complete")
+                    self.assertTrue(all(b.stop_event.wait(1.) for b in lc.backends.values()))
+
+    def test_paired_hung_submission_stops_peer_without_channel_race(self):
+        lc, old, fresh, frame = self.moving_samples("both", "right")
+        self.loop.paired_dispatch = True
+        self.loop.max_gap_s = .050
+        self.loop.clearance = SimpleNamespace(validate=lambda *a:None,
+                                              pair_separated=lambda *a:True)
+        blocked, unblock = threading.Event(), threading.Event()
+        left, right = lc.backends["left"], lc.backends["right"]
+        def slow(*args):
+            blocked.set()
+            unblock.wait(2.)
+        left.send_servo = slow
+        try:
+            with self.assertRaisesRegex(RuntimeError, "paired dispatch failed"):
+                self.loop.cycle(frame, old, latest=lambda:frame,
+                                latest_observations=lambda:fresh)
+            self.assertTrue(blocked.is_set())
+            self.assertTrue(right.stop_event.wait(1.))
+            self.assertFalse(left.stop_event.is_set())
+            self.assertTrue(lc.fault)
+        finally:
+            unblock.set()
+            self.assertTrue(left.stop_event.wait(1.))
+
     def test_envelope_free_reference_feedback(self):
         _,old,fresh,frame = self.moving_samples("right","right")
         ids = {"left":np.arange(6),"right":np.arange(6,12)}
@@ -2040,6 +3426,148 @@ class Regression(unittest.TestCase):
     def advance_feedback_clock(self, dt):
         self.now += dt
         self.obs = {side: replace(obs, received=self.now) for side,obs in self.obs.items()}
+
+    def test_dual_gap_override_is_explicit_and_bounded(self):
+        cfg = reference_fixture_settings()
+        for arm in ("left", "right", "both"):
+            self.assertEqual(configured_send_gap(cfg, arm), .030)
+        self.assertEqual(configured_send_gap(cfg, "both", 60), .060)
+        self.assertEqual(cfg.safety.max_gap_s, .030)
+        for arm in SIDES:
+            with self.assertRaisesRegex(ValueError, "requires --arm both"):
+                configured_send_gap(cfg, arm, 60)
+        for invalid in (float("nan"), float("inf"), -1, 29, 60.1):
+            with self.assertRaises(ValueError):
+                configured_send_gap(cfg, "both", invalid)
+
+    def test_dual_gap_accepts_45ms_and_stops_after_three_late_cycles(self):
+        lc = self.physical_fixture("both", dual_send_gap_ms=60)
+        self.activate_physical("both")
+        self.assertEqual(self.loop.max_submission_s, .030)
+        self.advance_feedback_clock(.045)
+        count = self.loop.commands
+        self.physical_step(True, True, .2)
+        self.assertEqual(self.loop.commands, count+2)
+        self.assertEqual(self.loop.late_cycles, 0)
+        for _ in range(2):
+            self.advance_feedback_clock(.061)
+            self.physical_step(True, True, .3)
+        count = self.loop.commands
+        self.advance_feedback_clock(.061)
+        with self.assertRaisesRegex(RuntimeError, "3 consecutive late send-gap cycles"):
+            self.physical_step(True, True, .4)
+        self.assertEqual(self.loop.commands, count)
+        self.assertTrue(all(b.stop_event.wait(1.) for b in self.mock_backends.values()))
+
+    def test_expired_planning_snapshot_requires_fresh_revalidated_pair(self):
+        modes = (
+            "fresh",
+            "stale",
+            "collision",
+            "expires_during_validation",
+            "stale_peer_send",
+        )
+
+        for mode in modes:
+            with self.subTest(mode=mode):
+                lc, old, fresh, frame = self.moving_samples("both", "right")
+                self.loop.max_gap_s = .060
+                n = self.loop.commands
+                calls = []
+                reads = 0
+
+                def validate(obs, increments):
+                    calls.append((obs, tuple(increments)))
+                    if obs is old:
+                        self.now += .046
+                    elif mode == "collision":
+                        raise RuntimeError("mock fresh-pair collision")
+                    elif mode == "expires_during_validation":
+                        self.now += MAX_AGE + .001
+
+                def reread():
+                    nonlocal reads
+                    reads += 1
+                    if mode == "stale" or (
+                        mode == "stale_peer_send" and reads == 2
+                    ):
+                        return old
+                    return {
+                        side: replace(o, received=self.now)
+                        for side, o in fresh.items()
+                    }
+
+                def clutch():
+                    return SimpleNamespace(
+                        **{**vars(frame), "t_mono": self.now}
+                    )
+
+                self.loop.clearance = SimpleNamespace(validate=validate)
+
+                if mode == "fresh":
+                    self.loop.cycle(
+                        frame, old,
+                        latest=clutch,
+                        latest_observations=reread,
+                    )
+                    self.assertEqual(self.loop.commands, n + 2)
+                    self.assertEqual(reads, 2)
+                    self.assertEqual(set(calls[-1][1]), set(SIDES))
+                    self.assertIsNot(calls[-1][0], old)
+                    self.assertIsNone(lc.fault)
+                    self.assertEqual(self.loop.late_cycles, 0)
+
+                    for line in diagnostic_lines(
+                        self.loop, old, self.now, 46.
+                    ):
+                        self.assertIn("telemetry_age=52.0 ms", line)
+                        self.assertIn("last_send_pair_age=0.0 ms", line)
+                else:
+                    with self.assertRaisesRegex(
+                        RuntimeError,
+                        "stale controller telemetry|fresh-pair collision"
+                    ):
+                        self.loop.cycle(
+                            frame, old,
+                            latest=clutch,
+                            latest_observations=reread,
+                        )
+
+                    self.assertEqual(
+                        self.loop.commands,
+                        n + (mode == "stale_peer_send")
+                    )
+                    self.assertIsNotNone(lc.fault)
+
+                lc.trip("test complete")
+                self.assertTrue(all(
+                    b.stop_event.wait(1.)
+                    for b in self.mock_backends.values()
+                ))
+
+    def test_dual_override_preserves_submission_limit(self):
+        lc = self.physical_fixture("both", dual_send_gap_ms=60)
+        self.activate_physical("both")
+        send = self.mock_backends["left"].send_servo
+        def delayed_send(xyz, rpy):
+            send(xyz, rpy)
+            self.now += .031
+        self.mock_backends["left"].send_servo = delayed_send
+        count = self.mock_backends["right"].counts["send"]
+        with self.assertRaisesRegex(RuntimeError, "submission exceeded configured send gap"):
+            self.physical_step(True, True, .2)
+        self.assertEqual(self.mock_backends["right"].counts["send"], count)
+        self.assertTrue(all(b.stop_event.wait(1.) for b in self.mock_backends.values()))
+
+    def test_dual_override_does_not_extend_telemetry_freshness(self):
+        lc = self.physical_fixture("both", dual_send_gap_ms=60)
+        self.activate_physical("both")
+        count = self.loop.commands
+        self.obs["right"] = replace(self.obs["right"], received=self.now-.051)
+        with self.assertRaisesRegex(RuntimeError, "stale controller telemetry"):
+            self.physical_step(True, True, .2)
+        self.assertEqual(self.loop.commands, count)
+        self.assertTrue(all(b.stop_event.wait(1.) for b in self.mock_backends.values()))
 
     def test_taeuk_gap_accepts_24ms_and_late_recovery_resets(self):
         lc = self.physical_fixture("right")
@@ -2181,9 +3709,370 @@ class Regression(unittest.TestCase):
         released = self.frame(False,True,.2)
         frames = iter((frame,frame,released))
         n = self.loop.commands
-        with self.assertRaisesRegex(RuntimeError,"clutch changed during physical revalidation"):
-            self.loop.cycle(frame,old,latest=lambda:next(frames),latest_observations=lambda:fresh)
+        self.loop.cycle(frame,old,latest=lambda:next(frames),latest_observations=lambda:fresh)
+        self.assertIn("clutch changed during physical revalidation", self.loop.last_gate)
+        self.assertIsNone(lc.fault)
+        self.assertTrue(all(self.loop.latches[s].latched for s in SIDES))
         self.assertEqual(self.loop.commands,n)
+        self.assertTrue(all(b.stop_event.wait(1.) for b in self.mock_backends.values()))
+
+    def confirm_mock_stops(self):
+        lc = self.loop.lifecycle
+        acks = [st.future.result(timeout=1.) for st in lc.stopping.values()]
+        for dt in (.005,.010):
+            self.now = max([self.now,*acks]) + dt
+            self.obs = {s:replace(o,received=self.now,robot_state=1)
+                        for s,o in self.obs.items()}
+            lc.observe(self.obs)
+        self.assertFalse(lc.stopping)
+
+    def test_dual_slow_startup_has_no_first_cycle_servo_send(self):
+        lc = self.physical_fixture("both")
+        self.physical_step()
+        self.physical_step(True,True)
+        self.physical_step(True,True)
+        begin = self.mock_backends["right"].begin_streaming
+        def delay():
+            begin()
+            self.now += .031
+        self.mock_backends["right"].begin_streaming = delay
+        self.physical_step(True,True,.1)
+        self.assertEqual(set(self.loop.startup_anchors),set(SIDES))
+        self.assertEqual(self.loop.commands,0)
+        self.assertEqual(self.loop.last_send,{})
+        self.advance_feedback_clock(.020)
+        self.physical_step(True,True,.2)
+        self.assertEqual(self.loop.commands,2)
+        self.assertFalse(self.loop.startup_anchors)
+        self.assertIsNone(lc.fault)
+        lc.trip("test end")
+        self.assertTrue(all(b.stop_event.wait(1.) for b in self.mock_backends.values()))
+
+    def test_staggered_start_prepares_peer_only_after_due_send(self):
+        lc = self.physical_fixture("both")
+        self.activate_physical("left")
+        self.physical_step(True,True,.1)
+        self.physical_step(True,True,.1)
+        count = self.mock_backends["left"].counts["send"]
+        begin = self.mock_backends["right"].begin_streaming
+        def delay():
+            self.assertGreater(self.mock_backends["left"].counts["send"],count)
+            begin()
+            self.now += .031
+        self.mock_backends["right"].begin_streaming = delay
+        self.physical_step(True,True,.2)
+        self.assertIn("right",self.loop.startup_anchors)
+        self.assertEqual(self.mock_backends["right"].counts["send"],0)
+        self.advance_feedback_clock(.001)
+        self.physical_step(True,True,.3)
+        self.assertEqual(self.loop.late_cycles,1)
+        self.assertEqual(self.mock_backends["right"].counts["send"],0)
+        self.advance_feedback_clock(.020)
+        self.physical_step(True,True,.4)
+        self.assertEqual(self.mock_backends["right"].counts["send"],1)
+        self.assertIsNone(lc.fault)
+        lc.trip("test end")
+        self.assertTrue(all(b.stop_event.wait(1.) for b in self.mock_backends.values()))
+
+    def test_first_submission_refuses_unexpected_prepared_pose_drift(self):
+        lc = self.physical_fixture("right")
+        self.physical_step()
+        self.physical_step(False,True)
+        self.physical_step(False,True)
+        self.physical_step(False,True,.1)
+        self.assertEqual(self.loop.commands,0)
+        self.obs["right"] = replace(self.obs["right"],q=self.obs["right"].q+.06)
+        with self.assertRaisesRegex(RuntimeError,"pose/state changed before first"):
+            self.physical_step(False,True,.2)
+        self.assertEqual(self.loop.commands,0)
+        self.assertTrue(self.mock_backends["right"].stop_event.wait(1.))
+
+    def test_tracking_policy_active_idle_and_prepared(self):
+        lc = self.physical_fixture("both")
+        self.activate_physical("left")
+        left = replace(self.obs["left"],health=replace(
+            self.obs["left"].health,tracking_error_deg=.3))
+        right = replace(self.obs["right"],health=replace(
+            self.obs["right"].health,tracking_error_deg=.3))
+        self.loop._check_feedback("left",left)
+        with self.assertRaisesRegex(RuntimeError,r"tracking 0.300 deg > 0.1 deg"):
+            self.loop._check_feedback("right",right)
+        excessive = replace(left,health=replace(left.health,tracking_error_deg=.501))
+        with self.assertRaisesRegex(RuntimeError,r"tracking 0.501 deg > 0.5 deg"):
+            self.loop._check_feedback("left",excessive)
+        self.physical_step(True,True,.1)
+        self.physical_step(True,True,.1)
+        self.physical_step(True,True,.2)
+        self.assertIn("right",self.loop.startup_anchors)
+        with self.assertRaisesRegex(RuntimeError,r"tracking 0.300 deg > 0.1 deg"):
+            self.loop._check_feedback("right",right)
+        lc.trip("test end")
+        self.assertTrue(all(b.stop_event.wait(1.) for b in self.mock_backends.values()))
+
+    def test_rejected_proposal_stops_and_latches_until_fresh_release(self):
+        from unittest.mock import patch
+        lc = self.physical_fixture("both")
+        self.activate_physical("both")
+        count = self.loop.commands
+        reason = "predicted J3 9.9 deg from its limit < 10.0 deg"
+        denied = SimpleNamespace(reason=reason,plan=SimpleNamespace(stop=reason))
+        with patch("dasl_rb5_sim.control.dual_cycle.plan_candidate",return_value=denied):
+            self.physical_step(True,True,.2)
+        self.assertEqual(self.loop.commands,count)
+        self.assertIsNone(lc.fault)
+        self.assertTrue(all(self.loop.latches[s].latched for s in SIDES))
+        self.confirm_mock_stops()
+        self.physical_step(True,True,.3)
+        self.assertEqual(self.loop.commands,count)
+        self.physical_step(False,True,.3)
+        self.assertTrue(self.loop.latches["left"].latched)
+        self.physical_step(False,False)
+        self.assertFalse(any(self.loop.latches[s].latched for s in SIDES))
+        self.physical_step(True,True)
+        self.physical_step(True,True)
+        self.physical_step(True,True,.1)
+        self.physical_step(True,True,.2)
+        self.assertEqual(self.loop.commands,count+2)
+        self.assertIsNone(lc.fault)
+        lc.trip("test end")
+        self.assertTrue(all(b.stop_event.wait(1.) for b in self.mock_backends.values()))
+
+    def test_joint_margin_holds_recovery_until_valid_feedback_and_release(self):
+        from dasl_rb5_sim._teleop.kinematics import zyx_from_rot
+
+        lc = self.physical_fixture("both")
+        self.activate_physical("both")
+
+        count = self.loop.commands
+
+        self.loop._interrupt("mock rejected proposal")
+        self.confirm_mock_stops()
+
+        old = self.obs["left"]
+
+        # Synthetic fixture only: emulate a reference just inside
+        # Taeuk's stop margin without changing real configuration.
+        caps = list(self.loop.watch.s.joint_limit_deg)
+        caps[5] = abs(old.q[5]) + 10.01
+        self.loop.watch.s.joint_limit_deg = caps
+
+        qr = old.q_ref.copy()
+        qr[5] += np.copysign(.02, qr[5])
+
+        pr, rr = self.models["left"].tcp(qr)
+
+        self.obs["left"] = replace(
+            old,
+            q_ref=qr,
+            tcp_ref=np.r_[pr, zyx_from_rot(rr)]
+        )
+
+        for held in (False, True, False):
+
+            self.advance_feedback_clock(.01)
+            self.physical_step(held, held)
+
+            self.assertEqual(self.loop.commands, count)
+            self.assertIsNone(lc.fault)
+            self.assertFalse(lc.active)
+
+            self.assertTrue(all(
+                self.loop.latches[s].latched
+                for s in SIDES
+            ))
+
+            self.assertIn(
+                "left reference: J6 margin=",
+                self.loop.last_gate
+            )
+
+            self.assertEqual(
+                self.loop.clearance_status,
+                "CHECKED (sampled model)"
+            )
+
+        # Safe reference restored; held clutches must not restart motion.
+        self.obs["left"] = replace(old, received=self.now)
+
+        self.advance_feedback_clock(.01)
+        self.physical_step(True, True)
+
+        self.assertTrue(all(
+            self.loop.latches[s].latched for s in SIDES
+        ))
+
+        self.physical_step(False, False)
+
+        self.assertFalse(any(
+            self.loop.latches[s].latched for s in SIDES
+        ))
+
+        self.assertEqual(self.loop.commands, count)
+
+    def test_recovery_margin_still_enforces_hard_limits_and_clearance(self):
+
+        for hard in (False, True):
+
+            with self.subTest(hard_limit=hard):
+
+                lc = self.physical_fixture("both")
+                self.activate_physical("both")
+
+                count = self.loop.commands
+
+                self.loop._interrupt("mock rejected proposal")
+                self.confirm_mock_stops()
+
+                caps = list(self.loop.watch.s.joint_limit_deg)
+
+                caps[5] = (
+                    abs(self.obs["left"].q[5])
+                    + (-.01 if hard else 9.99)
+                )
+
+                self.loop.watch.s.joint_limit_deg = caps
+
+                if not hard:
+                    def reject(obs, inc):
+                        raise RuntimeError(
+                            "mock collision during recovery"
+                        )
+
+                    self.loop.clearance = SimpleNamespace(
+                        validate=reject
+                    )
+
+                with self.assertRaisesRegex(
+                    RuntimeError,
+                    "predicted J6|mock collision during recovery"
+                ):
+                    self.physical_step(False, False)
+
+                self.assertEqual(self.loop.commands, count)
+                self.assertIsNotNone(lc.fault)
+                self.assertFalse(lc.active)
+
+    def test_sampled_joint_travel_proposal_is_recoverable(self):
+        from unittest.mock import patch
+        lc = self.physical_fixture("both")
+        self.activate_physical("both")
+        self.loop.profile = replace(self.loop.profile,joint_travel_deg=.01)
+        count = self.loop.commands
+        candidate = SimpleNamespace(reason=None,plan=None,
+            target=self.obs["left"].tcp[:3].copy(),
+            dq=np.array([.05,0.,0.,0.,0.,0.]))
+        with patch("dasl_rb5_sim.control.dual_cycle.plan_candidate",return_value=candidate):
+            self.physical_step(True,True,.2)
+        self.assertEqual(self.loop.commands,count)
+        self.assertIn("outside commissioning envelope (joint travel)",self.loop.last_gate)
+        self.assertIsNone(lc.fault)
+        self.assertTrue(all(b.stop_event.wait(1.) for b in self.mock_backends.values()))
+
+    def test_clutch_change_after_first_submission_stops_pair(self):
+        lc = self.physical_fixture("both")
+        self.activate_physical("both")
+        frame = self.frame(True,True,.2)
+        released = self.frame(True,False,.2)
+        frames = iter((frame,frame,released))
+        n = self.loop.commands
+        self.loop.cycle(frame,self.obs,latest=lambda:next(frames),latest_observations=lambda:self.obs)
+        self.assertEqual(self.loop.commands,n+1)
+        self.assertIsNone(lc.fault)
+        self.assertTrue(all(b.stop_event.wait(1.) for b in self.mock_backends.values()))
+        self.assertTrue(all(self.loop.latches[s].latched for s in SIDES))
+
+    def test_stale_leader_pauses_and_requires_new_clutch_press(self):
+        lc = self.physical_fixture("both")
+        self.activate_physical("both")
+        n = self.loop.commands
+        self.advance_feedback_clock(.057)
+        frame = self.frame(True,True,.2)
+        frame.t_mono -= .057
+        self.loop.cycle(frame,self.obs,latest=lambda:frame,latest_observations=lambda:self.obs)
+        self.assertEqual(self.loop.commands,n)
+        self.assertIsNone(lc.fault)
+        self.assertEqual(self.loop.leader_watch.failures,1)
+        self.confirm_mock_stops()
+        self.physical_step(True,True,.3)
+        self.assertEqual(self.loop.leader_watch.failures,0)
+        self.assertEqual(self.loop.commands,n)
+        self.physical_step(False,False)
+        self.assertFalse(any(self.loop.latches[s].latched for s in SIDES))
+        self.physical_step(True,True)
+        self.physical_step(True,True)
+        self.physical_step(True,True,.1)
+        self.physical_step(True,True,.2)
+        self.assertEqual(self.loop.commands,n+2)
+        lc.trip("test end")
+        self.assertTrue(all(b.stop_event.wait(1.) for b in self.mock_backends.values()))
+
+    def test_three_consecutive_stale_leader_cycles_latch_fault(self):
+        lc = self.physical_fixture("both")
+        self.activate_physical("both")
+        n = self.loop.commands
+        for i in range(2):
+            self.advance_feedback_clock(.020)
+            self.loop.pause_stale_leader("mock stale frame",self.obs)
+            self.assertEqual(self.loop.leader_watch.failures,i+1)
+        self.advance_feedback_clock(.020)
+        with self.assertRaisesRegex(RuntimeError,"3 consecutive telemetry failures"):
+            self.loop.pause_stale_leader("mock stale frame",self.obs)
+        self.assertEqual(self.loop.commands,n)
+        self.assertIsNotNone(lc.fault)
+        self.assertTrue(all(b.stop_event.wait(1.) for b in self.mock_backends.values()))
+
+    def test_stale_reread_after_partial_dispatch_blocks_peer(self):
+        lc = self.physical_fixture("both")
+        self.activate_physical("both")
+        frame = self.frame(True,True,.2)
+        n = self.loop.commands
+        calls = 0
+        def latest():
+            nonlocal calls
+            calls += 1
+            if calls == 3:
+                raise StaleLeaderFrame("mock 57 ms stale reread")
+            return frame
+        self.loop.cycle(frame,self.obs,latest=latest,latest_observations=lambda:self.obs)
+        self.assertEqual(self.loop.commands,n+1)
+        self.assertEqual(self.loop.leader_watch.failures,1)
+        self.assertIsNone(lc.fault)
+        self.assertTrue(all(b.stop_event.wait(1.) for b in self.mock_backends.values()))
+
+    def test_recovery_stop_failure_remains_latched(self):
+        lc = self.physical_fixture("both")
+        self.activate_physical("both")
+        n = self.loop.commands
+        def failed_stop():
+            raise RuntimeError("mock stop failed")
+        self.mock_backends["left"].request_stop = failed_stop
+        # The background stop may fail before this cycle polls it, or on
+        # the next cycle. Either way there must be a latched failure.
+        try:
+            self.loop.pause_stale_leader("mock stale frame",self.obs)
+        except RuntimeError as exc:
+            self.assertIn("STOP NOT CONFIRMED",str(exc))
+        else:
+            with self.assertRaisesRegex(RuntimeError,"mock stop failed"):
+                lc.stopping["left"].future.result(timeout=1.)
+            self.advance_feedback_clock(.005)
+            with self.assertRaisesRegex(RuntimeError,"STOP NOT CONFIRMED"):
+                self.physical_step(False,False)
+        self.assertEqual(self.loop.commands,n)
+        self.assertIsNotNone(lc.fault)
+        self.assertTrue(self.mock_backends["right"].stop_event.wait(1.))
+
+    def test_actual_pose_violation_not_a_recoverable_proposal(self):
+        lc = self.physical_fixture("both")
+        self.activate_physical("both")
+        n = self.loop.commands
+        self.loop.profile = replace(self.loop.profile,joint_travel_deg=.01)
+        self.obs["left"] = replace(self.obs["left"],q=self.obs["left"].q+np.array([.02,0,0,0,0,0]))
+        # Released clutch takes the zero-motion measured-pose path.
+        with self.assertRaisesRegex(RuntimeError,"outside commissioning envelope"):
+            self.physical_step(False,True,.2)
+        self.assertEqual(self.loop.commands,n)
+        self.assertIsNotNone(lc.fault)
         self.assertTrue(all(b.stop_event.wait(1.) for b in self.mock_backends.values()))
 
     def test_fk_cache_exact_upstream_equivalence(self):
@@ -2254,7 +4143,8 @@ class Regression(unittest.TestCase):
         robot = SimpleNamespace(
             move_servo_l=lambda *a,**kw: events.append(("servo",kw)) or result,
             task_stop=lambda *a,**kw: events.append(("stop",kw)) or result,
-            enable_waiting_ack=lambda *a: events.append(("ack",{})))
+            eval=lambda rc,cmd,**kw: events.append((cmd,kw)) or result,
+            enable_waiting_ack=lambda *a: events.append(("ack",{})) or True)
         rb5 = SimpleNamespace(rb=SimpleNamespace(ReturnType=SimpleNamespace(Success="success")),
                 robot=robot, rc=object(), servo_args=(.02,.1,1.,.5),
                 tcp_offset=lambda:(verified_offset("left"),0.),
@@ -2265,14 +4155,81 @@ class Regression(unittest.TestCase):
         backend.send_servo(np.zeros(3),np.zeros(3))
         backend.request_stop()
         self.assertEqual(backend.counts,dict(begin=1,send=1,end=0,stop=1))
-        self.assertEqual(events[-1][0],"stop")
+        self.assertEqual([event for event,_ in events],
+                         ["begin","servo","task stop","ack","stop"])
         self.assertEqual(events[-1][1]["timeout"],.5)
+        self.assertFalse(backend._ack_disabled_possible)
+        # When ACK mode was never disabled, no restoration is necessary.
+        backend.request_stop()
+        self.assertEqual([event for event,_ in events[-2:]], ["stop","stop"])
+        self.assertEqual(backend.counts["stop"],2)
+
+        # Simulate the native handshake failing after a stop submission.
+        backend.begin_streaming()
+        robot.enable_waiting_ack = lambda *a: events.append(("ack_failed",{})) or False
+        with self.assertRaisesRegex(RuntimeError,"ACK restoration failed"):
+            backend.request_stop()
+        self.assertEqual([event for event,_ in events[-2:]],
+                         ["task stop","ack_failed"])
+        self.assertEqual(backend.counts["stop"],2)
+        self.assertTrue(backend._ack_disabled_possible)
+        robot.enable_waiting_ack = lambda *a: True
+        robot.eval = lambda *a,**kw: failure
+        with self.assertRaisesRegex(RuntimeError,"initial task_stop submission"):
+            backend.request_stop()
+        self.assertEqual(backend.counts["stop"],2)
+        robot.eval = lambda *a,**kw: result
         robot.move_servo_l=lambda *a,**kw:failure
         robot.task_stop=lambda *a,**kw:failure
         with self.assertRaisesRegex(RuntimeError,"servo submission"):
             backend.send_servo(np.zeros(3),np.zeros(3))
         with self.assertRaisesRegex(RuntimeError,"task_stop"):
             backend.request_stop()
+
+    def test_blocked_ack_restoration_does_not_confirm_stop(self):
+        from dasl_rb5_sim.hardware.tcp_config import verified_offset
+        lc = self.physical_fixture("both")
+        requested = threading.Event()
+        waiting = threading.Event()
+        unblock = threading.Event()
+        result = SimpleNamespace(type=lambda: "success")
+
+        def submit(rc, command, **kw):
+            self.assertEqual(command, "task stop")
+            requested.set()
+            return result
+
+        def restore(rc):
+            waiting.set()
+            return unblock.wait(2.)
+
+        robot = SimpleNamespace(eval=submit, enable_waiting_ack=restore,
+                                 task_stop=lambda *a, **kw: result)
+        rb5 = SimpleNamespace(
+            rb=SimpleNamespace(ReturnType=SimpleNamespace(Success="success")),
+            robot=robot, rc=object(),
+            tcp_offset=lambda: (verified_offset("left"), 0.),
+            begin_streaming=lambda: None, check_errors=lambda: None)
+        left = PhysicalBackend(rb5, "left")
+        lc.backends["left"] = left
+        lc.begin("left")
+        lc.begin("right")
+        try:
+            lc.trip("mock emergency")
+            self.assertTrue(waiting.wait(1.))
+            self.assertTrue(requested.is_set())
+            self.assertTrue(lc.backends["right"].stop_event.wait(1.))
+            self.assertEqual(left.counts["stop"], 0)
+            self.assertFalse(lc.stopping["left"].future.done())
+            self.now += 3.1
+            with self.assertRaisesRegex(RuntimeError, "STOP NOT CONFIRMED"):
+                lc.observe(self.obs)
+            self.assertIn("ack=pending", lc.stop_errors["left"])
+            with self.assertRaisesRegex(RuntimeError, "stream not permitted"):
+                lc.begin("left")
+        finally:
+            unblock.set()
+            lc.stopping["left"].future.result(timeout=1.)
 
     def test_physical_failed_stop_still_requests_peer(self):
         lc = self.physical_fixture("both")
@@ -2374,7 +4331,7 @@ class Regression(unittest.TestCase):
         old = self.obs["right"]
         self.obs["right"] = Observation(old.q, old.tcp, old.received,
             SimpleNamespace(ok=False, tracking_error_deg=0., reasons=("fault",)))
-        with self.assertRaisesRegex(RuntimeError, "controller/tracking"):
+        with self.assertRaisesRegex(RuntimeError, "controller fault"):
             self.step(True, True, .2)
         self.assertEqual(self.loop.commands, n)
 
@@ -2446,6 +4403,250 @@ class Regression(unittest.TestCase):
             outside = st.home + st.workspace.R.T @ np.array([0.,0.,51.])
             with self.assertRaisesRegex(RuntimeError, "outside DASL workspace"):
                 self.loop._check_workspace(side, outside, "test target")
+
+    def test_expanded_workspace_is_explicit_and_bounded(self):
+        cfg = reference_fixture_settings()
+        self.assertFalse(reference_profile(cfg, SimpleNamespace()).expanded_workspace)
+        for invalid in (30, 45, 60):
+            with self.assertRaises(ValueError):
+                reference_profile(cfg, SimpleNamespace(joint_travel_deg=invalid))
+        with self.assertRaisesRegex(ValueError, "requires explicit"):
+            reference_profile(cfg, SimpleNamespace(workspace="expanded"))
+        for cap in (30, 45, 60):
+            profile = reference_profile(cfg, SimpleNamespace(workspace="expanded", joint_travel_deg=cap))
+            self.assertTrue(profile.expanded_workspace)
+            self.assertEqual(profile.joint_travel_deg, cap)
+            self.assertEqual(profile.speed_mm_s, cfg.mapping.speed_mm_s)
+            self.assertEqual(profile.joint_caps_deg_s, (75.,60.,60.,60.,60.,60.))
+        for cap in (61, float("nan"), -1):
+            with self.assertRaises(ValueError):
+                reference_profile(cfg, SimpleNamespace(workspace="expanded", joint_travel_deg=cap))
+
+    def test_expanded_workspace_asymmetric_world_bounds(self):
+        cfg = reference_fixture_settings()
+        profile = reference_profile(cfg, SimpleNamespace(workspace="expanded", joint_travel_deg=30))
+        for side in SIDES:
+            rotation = (np.array([[0.,0.,1.],[-1.,0.,0.],[0.,-1.,0.]])
+                        if side == "left" else np.array([[0.,0.,-1.],[1.,0.,0.],[0.,-1.,0.]]))
+            origin = self.obs[side].tcp[:3]
+            box = workspace_factory({side:rotation}, profile, "expanded")(side,origin)
+            self.assertEqual(EXPANDED_LOWER_MM, (-1650., -1300., -50.))
+            self.assertEqual(EXPANDED_UPPER_MM, (1650., 150., 2550.))
+            for raw,expected in [([1800,200,2700], EXPANDED_UPPER_MM),
+                                 ([-1800,-1500,-1200], EXPANDED_LOWER_MM),
+                                 ([200,100,700],[200,100,700]),
+                                 ([1500,-1000,2000],[1500,-1000,2000]),
+                                 ([0,0,2300],[0,0,2300]),
+                                 ([0,0,2550],[0,0,2550]),
+                                 ([0,0,2600],[0,0,2550]),
+                                 ([0,-1250,0],[0,-1250,0]),
+                                 ([0,200,0],[0,150,0]),
+                                 ([0,0,-100],[0,0,-50])]:
+                p = origin+rotation.T@np.array(raw,dtype=float)
+                np.testing.assert_allclose(box.world_offset(box.clamp(p)), expected, atol=1e-8)
+        with self.assertRaises(ValueError):
+            workspace_factory({}, OperatingProfile(), "expanded")
+        with self.assertRaisesRegex(ValueError, "spherical cap"):
+            workspace_from_args(SimpleNamespace(workspace="expanded", travel_mm=25.), {})
+
+    def test_expanded_workspace_requires_matching_profile_and_clearance(self):
+        cfg = reference_fixture_settings()
+        profile = reference_profile(cfg, SimpleNamespace(workspace="expanded", joint_travel_deg=30))
+        lim = configured_limits(cfg,profile)
+        rotations = {s: np.eye(3) for s in SIDES}
+        factory = workspace_factory(rotations,profile,"expanded")
+        with self.assertRaisesRegex(RuntimeError,"requires MuJoCo clearance"):
+            DirectLoop(cfg,self.models,self.loop.watch,lim,self.obs,
+                       factory,None,None,profile=profile,workspace="expanded",clock=lambda:self.now)
+        with self.assertRaisesRegex(ValueError,"profile/workspace"):
+            DirectLoop(cfg,self.models,self.loop.watch,lim,self.obs,
+                       factory,None,None,profile=profile,workspace="rectangular",clock=lambda:self.now)
+
+    def test_expanded_workspace_preserves_actual_pose_and_clearance_checks(self):
+        cfg = reference_fixture_settings()
+        profile = reference_profile(cfg, SimpleNamespace(workspace="expanded", joint_travel_deg=30))
+        lim = configured_limits(cfg,profile)
+        rotations = {s: np.eye(3) for s in SIDES}
+        factory = workspace_factory(rotations,profile,"expanded")
+        calls = []
+        guard = SimpleNamespace(validate=lambda obs,inc:calls.append(inc))
+        loop = DirectLoop(cfg,self.models,self.loop.watch,lim,self.obs,
+                          factory,None,None,profile=profile,workspace="expanded",
+                          clock=lambda:self.now,clearance=guard)
+        self.assertEqual(len(calls),1)
+        def reject(obs,inc):
+            raise RuntimeError("Inter-arm clearance: mocked")
+        guard.validate = reject
+        with self.assertRaisesRegex(RuntimeError, "Inter-arm clearance"):
+            loop._check_clearance(self.obs,{})
+        self.assertEqual(loop.clearance_status,"REJECTED")
+        self.assertEqual(loop.commands,0)
+
+    def _history_fixture(self):
+        from dasl_rb5_sim.hardware.cb06_health import CB06Health
+        pair = ReadOnlyPair(None, {s: "" for s in SIDES}, physical=True)
+        now = time.monotonic()
+        clean = CB06Health(True, True, 0., ())
+        for s in SIDES:
+            obs = replace(self.obs[s], received=now, q_ref=self.obs[s].q.copy(),
+                          health=clean)
+            pair._store(s, obs)
+        right = pair.samples["right"]
+        old = replace(right, collision_history=1,
+                      health=CB06Health(False, True, 0., ("previous out-collision state 1",)))
+        pair._store("right", old)
+        return pair, old
+
+    def test_recording_history_snapshot_is_read_only_and_monitored(self):
+        physical, _ = self._history_fixture()
+        with self.assertRaisesRegex(RuntimeError, "recording-only"):
+            physical.recording_history_snapshot()
+
+        for event in ("history changed", "self-collision reported"):
+            pair, old = self._history_fixture()
+            pair.physical = False
+            snapshot = pair.recording_history_snapshot()
+            self.assertTrue(snapshot["right"].health.ok)
+            self.assertEqual(snapshot["right"].collision_history, 1)
+            self.assertFalse(pair.samples["right"].health.ok)
+            if event == "history changed":
+                bad = replace(old, collision_history=2,
+                    health=replace(old.health,
+                                   reasons=("previous out-collision state 2",)))
+            else:
+                bad = replace(old, health=replace(old.health,
+                    reasons=old.health.reasons + ("self-collision reported",)))
+            pair._store("right", bad)
+            pair._store("right", old)
+            with self.assertRaisesRegex(RuntimeError, event):
+                pair.latest()
+
+        pair, old = self._history_fixture()
+        pair.physical = False
+        pair._store("right", replace(old, health=replace(old.health,
+            reasons=old.health.reasons + ("out-collision reported",))))
+        with self.assertRaisesRegex(RuntimeError, "out-collision reported"):
+            pair.recording_history_snapshot()
+        self.assertFalse(pair.history_acknowledged)
+
+    def test_collision_history_requires_session_review(self):
+        pair, old = self._history_fixture()
+        self.assertFalse(pair.latest()["right"].health.ok)
+        baseline = pair.begin_collision_review()
+        self.assertFalse(pair.latest()["right"].health.ok)
+        with self.assertRaisesRegex(RuntimeError, "not confirmed"):
+            pair.complete_collision_review(baseline, confirmed=False)
+        pair.complete_collision_review(baseline, confirmed=True)
+        self.assertTrue(pair.latest()["right"].health.ok)
+        self.assertEqual(pair.latest()["right"].collision_history, 1)
+        self.assertFalse(pair.samples["right"].health.ok)
+
+    def test_single_arming_prompt_defers_collision_acknowledgement(self):
+        pair, old = self._history_fixture()
+        review = pair.begin_collision_review()
+
+        preview = reviewed_history_view(old, old.collision_history)
+
+        self.assertTrue(preview.health.ok)
+        self.assertFalse(pair.history_acknowledged)
+        self.assertFalse(pair.latest()["right"].health.ok)
+
+        prompts = []
+
+        def decline(prompt):
+            prompts.append(prompt)
+            return "CANCEL"
+
+        self.assertFalse(
+            confirm_physical_startup(pair, review, ask=decline)
+        )
+
+        self.assertEqual(len(prompts), 1)
+        self.assertFalse(pair.history_acknowledged)
+
+        def accept(prompt):
+            prompts.append(prompt)
+            self.assertFalse(pair.history_acknowledged)
+            return "ARM"
+
+        self.assertTrue(
+            confirm_physical_startup(pair, review, ask=accept)
+        )
+
+        self.assertEqual(len(prompts), 2)
+        self.assertTrue(pair.history_acknowledged)
+        self.assertTrue(pair.latest()["right"].health.ok)
+
+    def test_single_arming_prompt_rejects_changed_history(self):
+        pair, old = self._history_fixture()
+        review = pair.begin_collision_review()
+
+        def accept_with_changed_history(prompt):
+            changed = replace(
+                old,
+                collision_history=2,
+                health=replace(
+                    old.health,
+                    reasons=("previous out-collision state 2",)
+                )
+            )
+            pair._store("right", changed)
+            return "ARM"
+
+        with self.assertRaisesRegex(RuntimeError, "feedback changed"):
+            confirm_physical_startup(
+                pair, review,
+                ask=accept_with_changed_history
+            )
+
+        self.assertFalse(pair.history_acknowledged)
+
+    def test_collision_history_cannot_mask_current_fault(self):
+        pair, old = self._history_fixture()
+        live_fault = replace(old, health=replace(old.health,
+            reasons=old.health.reasons + ("out-collision reported",)))
+        pair._store("right", live_fault)
+        with self.assertRaisesRegex(RuntimeError, "out-collision reported"):
+            pair.begin_collision_review()
+
+    def test_collision_history_same_code_current_event_latches(self):
+        pair, old = self._history_fixture()
+        pair.complete_collision_review(pair.begin_collision_review(), confirmed=True)
+        live_fault = replace(old, health=replace(old.health,
+            reasons=old.health.reasons + ("self-collision reported",)))
+        pair._store("right", live_fault)
+        self.assertFalse(pair.latest(for_shutdown=True)["right"].health.ok)
+        pair._store("right", old)
+        with self.assertRaisesRegex(RuntimeError, "self-collision reported"):
+            pair.latest()
+        self.assertTrue(pair.latest(for_shutdown=True)["right"].health.ok)
+
+    def test_collision_history_changed_during_review_blocks_arming(self):
+        pair, old = self._history_fixture()
+        baseline = pair.begin_collision_review()
+        changed = replace(old, collision_history=2,
+            health=replace(old.health, reasons=("previous out-collision state 2",)))
+        pair._store("right", changed)
+        pair._store("right", old)
+        with self.assertRaisesRegex(RuntimeError, "feedback changed"):
+            pair.complete_collision_review(baseline, confirmed=True)
+
+    def test_collision_history_changed_after_review_latches(self):
+        pair, old = self._history_fixture()
+        pair.complete_collision_review(pair.begin_collision_review(), confirmed=True)
+        changed = replace(old, collision_history=3,
+            health=replace(old.health, reasons=("previous out-collision state 3",)))
+        pair._store("right", changed)
+        with self.assertRaisesRegex(RuntimeError, "history changed"):
+            pair.latest()
+        self.assertFalse(pair.latest(for_shutdown=True)["right"].health.ok)
+
+    def test_workspace_fault_reports_world_axis_and_excess(self):
+        self.setup_profile(OperatingProfile(), workspace="rectangular")
+        st = self.loop.state["left"]
+        outside = st.home + st.workspace.R.T @ np.array([0., 150.02, 0.])
+        with self.assertRaisesRegex(RuntimeError, r"outside DASL workspace.*world XYZ=.*excess="):
+            self.loop._check_workspace("left", outside, "reference TCP")
 
     def test_workspace_flag_and_legacy_travel(self):
         self.assertEqual(workspace_from_args(SimpleNamespace(), {}), "rectangular")
@@ -2637,7 +4838,7 @@ def reference_fixture_settings():
             accel_mm_s2=2500., lead_per_step=2., max_lag_mm=10.),
         yaw=SimpleNamespace(speed_deg_s=15., range_deg=90., max_lag_deg=5.),
         safety=SimpleNamespace(joint_speed_deg_per_cycle=[1.5]+[1.2]*5,
-            max_gap_s=.03, max_late_cycles=3,
+            max_gap_s=.03, max_late_cycles=3, max_leader_fails=3,
             joint_limit_deg=[360.]*6, j5_slow_deg=20., j5_stop_deg=10.,
             shoulder_slow_mm=50., shoulder_stop_mm=20., elbow_slow_deg=20.,
             elbow_stop_deg=10., joint_limit_slow_deg=15., joint_limit_stop_deg=10., min_speed_scale=.1))
@@ -2819,6 +5020,47 @@ def geometry_regression():
             times.append((time.perf_counter()-start)*1000)
         print(f"dual sweep {size:g} deg: median={np.median(times):.3f} ms p95={np.percentile(times,95):.3f} ms max={max(times):.3f} ms")
     print("Geometry regression: passed at these recorded poses only.")
+    # Integrated candidate with the real installed collision model but only
+    # synthetic feedback and mock transports. Never open physical devices.
+    cfg = upstream_settings(root)
+    fixture = Regression()
+    life = fixture.physical_fixture(
+        "both", reference_profile(cfg, SimpleNamespace()), cfg,
+        dual_send_gap_ms=50)
+    fixture.loop.clearance = guard
+    times, modes = [], []
+    try:
+        fixture.activate_physical("both")
+        fixture.loop.paired_dispatch = True
+        n = fixture.loop.commands
+        for i in range(30):
+            fixture.advance_feedback_clock(PERIOD)
+            start = time.perf_counter()
+            fixture.physical_step(True, True, .10+.05*np.sin(i*.12))
+            times.append((time.perf_counter()-start)*1000)
+            modes.append(fixture.loop.last_dispatch_mode)
+            if modes[-1] == "paired" and fixture.loop.last_motion_profile["geom_calls"] != 1:
+                raise RuntimeError("paired path repeated geometry validation")
+            # Ideal model feedback only (not a dynamic or physical simulation).
+            from dasl_rb5_sim._teleop.kinematics import zyx_from_rot
+            for side in SIDES:
+                o = fixture.obs[side]
+                dq = fixture.models[side].predict(
+                    o.q_ref, fixture.loop.state[side].target-o.tcp_ref[:3], dyaw_deg=0.)
+                q = o.q_ref+dq
+                xyz, rot = fixture.models[side].tcp(q)
+                tcp = np.r_[xyz,zyx_from_rot(rot)]
+                fixture.obs[side] = replace(o,q=q,q_ref=q.copy(),tcp=tcp,tcp_ref=tcp.copy())
+        if (fixture.loop.commands-n != 60 or "paired" not in modes
+                or life.fault or max(times) >= 50.):
+            raise RuntimeError("paired geometry integration needs review")
+        print(f"Paired integration: {modes.count('paired')}/30 paired cycles; "
+              f"p95={np.percentile(times,95):.3f} ms max={max(times):.3f} ms")
+    finally:
+        life.trip("offline integrated geometry test complete")
+        for backend in life.backends.values():
+            if not backend.stop_event.wait(1.):
+                raise RuntimeError("mock stop not observed")
     print("Physical servo commands sent: 0")
 
 
@@ -2838,8 +5080,8 @@ def main():
                         help="taeuk reads upstream real/robot YAML; required for physical transmission")
     parser.add_argument("--arm", choices=("left","right","both"),
                         help="select planner arm(s); overrides DASL_ARM (default both)")
-    parser.add_argument("--workspace", choices=("rectangular","commissioning"),
-                        help="reuse DASL rectangular box (live default); commissioning retains the old radius")
+    parser.add_argument("--workspace", choices=("rectangular","commissioning","expanded"),
+                        help="rectangular default, commissioning radius, or explicit asymmetric expanded candidate")
     parser.add_argument("--check-clearance", action="store_true",
                         help="also run existing headless geometry checks during recording-only live operation")
     parser.add_argument("--leader-port", default="/dev/rby1_leader_arm", help="RB-Y1 serial device")
@@ -2851,14 +5093,49 @@ def main():
     parser.add_argument("--accel-mm-s2", "--accel", type=float, help="acceleration ceiling")
     parser.add_argument("--joint-speed-deg-s", "--joint-speed", type=float, help="uniform joint speed ceiling")
     parser.add_argument("--travel-mm", "--travel", type=float, help="legacy commissioning sphere radius (max 25); not used in rectangular mode")
-    parser.add_argument("--joint-travel-deg", "--joint-travel", type=float, help="joint envelope (max 20)")
+    parser.add_argument("--joint-travel-deg", "--joint-travel", type=float,
+                        help="relative joint envelope (max 20 normally, up to 60 only with expanded workspace)")
     parser.add_argument("--lead-mm", "--lead", type=float, help="target lead ceiling")
     parser.add_argument("--debug-hz", type=float, default=5., help="status frequency, 0 < Hz <= 5")
+    parser.add_argument("--dual-send-gap-ms", type=float,
+                        help="explicit dual-arm commissioning candidate, up to 60 ms; upstream default unchanged")
+    parser.add_argument("--paired-dispatch", action="store_true",
+                        help="opt-in dual dispatch candidate with serial fallback")
     parser.add_argument("--benchmark-speeds", type=float, nargs=5, metavar="MM_S",
                         help="five distinct speed caps; default 20/40/60/80/100%% of --speed")
     parser.add_argument("--benchmark-cycles", type=int, default=100,
                         help="cycles per profile, 20 to 5000 (default 100)")
+    parser.add_argument(
+        "--record-timing-ms", nargs=2, type=float,
+        metavar=("PERIOD", "GAP"),
+        help="recording-only dual-arm timing with clearance"
+    )
+
     args = parser.parse_args()
+
+    if args.record_timing_ms is not None:
+        if (args.transmit or args.regression or args.geometry_regression
+                or args.benchmark or not args.check_clearance
+                or args.profile != "taeuk"):
+            parser.error(
+                "--record-timing-ms requires recording-only Taeuk with --check-clearance"
+            )
+        try:
+            if arm_from_args(args) != "both":
+                raise ValueError("--record-timing-ms requires --arm both")
+            recording_timing(args.record_timing_ms)
+        except ValueError as exc:
+            parser.error(str(exc))
+
+    if args.paired_dispatch:
+        if not args.transmit or arm_from_args(args) != "both":
+            parser.error("--paired-dispatch requires --transmit --arm both")
+        if args.dual_send_gap_ms is None:
+            args.dual_send_gap_ms = 50.
+        if args.dual_send_gap_ms > 50.:
+            parser.error("paired dispatch candidate uses at most 50 ms")
+    if args.dual_send_gap_ms is not None and not args.transmit:
+        parser.error("--dual-send-gap-ms requires --transmit and --arm both")
     if args.geometry_regression:
         geometry_regression()
         return
@@ -2877,8 +5154,12 @@ def main():
     try:
         arm = arm_from_args(args)
         workspace = workspace_from_args(args)
+        if workspace == "expanded" and (args.profile != "taeuk" or args.benchmark):
+            raise ValueError("expanded workspace requires Taeuk and live geometry checks")
         settings = upstream_settings() if args.profile == "taeuk" else None
         profile = reference_profile(settings, args) if settings is not None else profile_from_args(args)
+        if args.dual_send_gap_ms is not None:
+            configured_send_gap(settings, arm, args.dual_send_gap_ms)
         if not np.isfinite(args.debug_hz) or not 0 < args.debug_hz <= 5.:
             raise ValueError("--debug-hz must be in (0, 5]")
         if not 20 <= args.benchmark_cycles <= 5000:
@@ -2910,6 +5191,9 @@ def main():
         physical=args.transmit,
         workspace=workspace,
         check_clearance=args.check_clearance,
+        dual_send_gap_ms=args.dual_send_gap_ms,
+        record_timing=args.record_timing_ms,
+        paired_dispatch=args.paired_dispatch,
     )
 
 
