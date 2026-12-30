@@ -1,0 +1,1 @@
+from dasl_rb5_sim.validation.direct_rb5.configuration_tests import ConfigurationRegression
