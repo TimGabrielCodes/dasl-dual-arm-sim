@@ -1,44 +1,146 @@
 # DASL direct RB5 configuration. Motion profiles may only lower existing caps.
 # Timing, workspace, follower wiring and geometry are locked in this refactor.
+# DASL: LOCKED: pinned upstream sources of the planner and controller settings.
 upstream:
+  # DASL: Taeuk's real-hardware YAML: mapping, servo, safety, and leader settings.
   real: external/rb5-lunchbox-packing/configs/real.yaml
+  # DASL: Upstream shared robot configuration. DASL follower IPs are defined below.
   robot: external/rb5-lunchbox-packing/configs/robot.yaml
+# DASL: Named motion ceilings. CLI selects a profile; overrides may only lower its caps.
 profiles:
+  # DASL: Reduced-speed profile for offline or live recording-only commissioning.
   commissioning:
+    # DASL: Radial/vertical Cartesian TCP speed ceiling in mm/s (uniform in commissioning).
     speed_mm_s: 20.0
+    # DASL: Cartesian target acceleration ceiling in mm/s^2.
     accel_mm_s2: 100.0
+    # DASL: Uniform per-joint angular speed ceiling in degrees/s.
     joint_speed_deg_s: 20.0
+    # DASL: Commissioning Cartesian sphere radius in mm; not used by rectangular/expanded modes.
     travel_mm: 25.0
+    # DASL: Maximum relative travel of each joint from startup, in degrees.
     joint_travel_deg: 20.0
+    # DASL: Absolute target lead ceiling in mm, NOT Taeuk's lead_per_step multiplier.
+    # DASL: Reference profiles derive effective lead_per_step from this cap and speed/period.
+    # DASL: At 360 mm/s and 0.02 s, upstream lead_per_step=2 gives 14.4 mm.
     lead_mm: 2.0
+  # DASL: Upstream-bounded reference profile initialized from Taeuk's original real.yaml.
   taeuk:
+    # DASL: Radial/vertical Cartesian TCP speed ceiling in mm/s (uniform in commissioning).
     speed_mm_s: 250.0
+    # DASL: Tangential TCP speed ceiling in mm/s, around the follower base axis.
     tangential_speed_mm_s: 360.0
+    # DASL: Cartesian target acceleration ceiling in mm/s^2.
     accel_mm_s2: 2500.0
+    # DASL: Per-joint angular speed ceilings [J1,...,J6] in degrees/s.
     joint_caps_deg_s: [75.0, 60.0, 60.0, 60.0, 60.0, 60.0]
+    # DASL: Absolute target lead ceiling in mm, NOT Taeuk's lead_per_step multiplier.
+    # DASL: Reference profiles derive effective lead_per_step from this cap and speed/period.
+    # DASL: At 360 mm/s and 0.02 s, upstream lead_per_step=2 gives 14.4 mm.
     lead_mm: 14.4
+  # DASL: Independent DASL profile initialized from Taeuk's real.yaml; tune within upstream caps.
+  tim:
+    # Initialized from the pinned upstream real.yaml.
+    # DASL: Radial/vertical Cartesian TCP speed ceiling in mm/s (uniform in commissioning).
+    speed_mm_s: 250.0
+    # DASL: Tangential TCP speed ceiling in mm/s, around the follower base axis.
+    tangential_speed_mm_s: 360.0
+    # DASL: Cartesian target acceleration ceiling in mm/s^2.
+    accel_mm_s2: 2500.0
+    # DASL: Per-joint angular speed ceilings [J1,...,J6] in degrees/s.
+    joint_caps_deg_s: [75.0, 60.0, 60.0, 60.0, 60.0, 60.0]
+    # DASL: Absolute target lead ceiling in mm, NOT Taeuk's lead_per_step multiplier.
+    # DASL: Reference profiles derive effective lead_per_step from this cap and speed/period.
+    # DASL: At 360 mm/s and 0.02 s, upstream lead_per_step=2 gives 14.4 mm.
+    lead_mm: 14.4
+# DASL: LOCKED: validated baseline timing policy; these are not general performance knobs.
 timing:
+  # DASL: Nominal planner period in seconds (0.02 s = 20 ms = 50 Hz).
   period_s: 0.02
+  # DASL: Maximum controller feedback age in seconds (0.05 s = 50 ms).
   max_telemetry_age_s: 0.05
+  # DASL: Upstream send-gap threshold and per-submission limit in seconds (30 ms).
   upstream_max_gap_s: 0.03
+  # DASL: Consecutive late-cycle threshold that requests a coordinated stop.
   max_late_cycles: 3
+  # DASL: Maximum explicit dual-arm send-gap override in ms; not the default.
   dual_send_gap_max_ms: 60
+  # DASL: Default and maximum send-gap override in ms for opt-in paired dispatch.
   paired_send_gap_ms: 50
+# DASL: LOCKED: DASL workspace measured from each follower's starting TCP.
 workspace:
+  # DASL: Default live workspace when none is selected; benchmarks normally use commissioning.
   default: rectangular
+  # DASL: Maximum commissioning sphere radius in mm, relative to startup TCP.
   commissioning_radius_mm: 25.0
+  # DASL: Normal maximum per-joint displacement from startup in degrees.
   joint_travel_max_deg: 20.0
+  # DASL: Maximum relative joint travel in expanded mode; explicit argument required.
   expanded_joint_travel_max_deg: 60.0
+  # DASL: World-axis [X,Y,Z] half-widths in mm; full dimensions are twice these values.
   rectangular_half_mm: [150.0, 150.0, 50.0]
+  # DASL: Minimum world-axis [X,Y,Z] offsets from startup TCP in mm.
   expanded_lower_mm: [-1650.0, -1300.0, -50.0]
+  # DASL: Maximum world-axis [X,Y,Z] offsets from startup TCP in mm; not guaranteed reach.
   expanded_upper_mm: [1650.0, 150.0, 2550.0]
+# DASL: Physical RB-Y1 leader connection and filtering source.
 leader:
+  # DASL: Serial device path; may be overridden with --leader-port.
   port: /dev/rby1_leader_arm
+  # DASL: LOCKED: use Taeuk's upstream leader filter settings.
   filter_source: upstream
+# DASL: LOCKED: calibrated controller endpoints; both followers are monitored in live sessions.
 followers:
+  # DASL: IPv4 address of the left RB5 CB06 controller.
   left: 10.0.2.6
+  # DASL: IPv4 address of the right RB5 CB06 controller.
   right: 10.0.2.7
+# DASL: LOCKED: existing collision-model installation configuration.
 geometry:
+  # DASL: Path to calibrated leader-to-world and follower-base rotations.
   mounts: configs/direct_rb5_mounts.json
+# DASL: Terminal status output settings; independent of the motion control frequency.
 diagnostics:
+  # DASL: Diagnostic lines per second per arm when status is available; greater than 0 and at most 5 Hz.
   frequency_hz: 5.0
+
+# Bare frame only. Physical authorization is CLI-only.
+startup:
+  profile: tim
+  pose: tabletop_ready
+  speed_deg_s: 42.0
+  accel_deg_s2: 60.0
+  settle_s: 3.0
+  tolerance_deg: 0.5
+  timeout_s: 90.0
+  poses:
+    bare_frame_ready:
+      left:
+      - 226.64447
+      - -71.04804
+      - -50.41963
+      - 36.02624
+      - -143.52104
+      - 162.13884
+      right:
+      - 130.35921
+      - 67.42886
+      - 65.70151
+      - -72.4606
+      - 136.80872
+      - 27.31353
+    tabletop_ready:
+      left:
+      - 221.544395
+      - -62.807055
+      - -71.490318
+      - 55.612164
+      - -142.821144
+      - 170.573189
+      right:
+      - 135.691934
+      - 60.959124
+      - 83.450795
+      - -88.357116
+      - 134.011322
+      - 20.838825

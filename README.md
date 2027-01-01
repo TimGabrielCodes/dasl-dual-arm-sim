@@ -1,67 +1,42 @@
-# DASL Arms Real
+# DASL Dual RB5 Physical Teleoperation
 
-Modular dual-arm physical teleoperation for two Rainbow Robotics RB5-850
-followers controlled by an RB-Y1 dual-arm leader.
+Physical dual-arm teleoperation using the RB-Y1 leader arms,
+two Rainbow Robotics RB5-850 followers and MuJoCo collision
+validation.
 
-Developed at the Drones and Autonomous Systems Laboratory (DASL).
+The system supports automatic ready positioning, simultaneous
+dual-arm teleoperation and standalone Dynamixel gripper control.
 
-The controller extends Taeuk Sun's upstream RB5 teleoperation implementation
-with independent and coordinated dual-arm operation, DASL workspace
-constraints, headless collision monitoring, and dual-arm diagnostics.
-
-## Release status
-
-This branch refactors the previously working feature/dual-arm-robust
-implementation without intentionally changing its motion policies.
-
-The refactored revision has passed offline regression, configuration,
-geometry, planner benchmark, and mocked paired-dispatch tests.
-
-Physical validation of this exact refactored revision remains outstanding.
-
-## Architecture
-
-| Module | Responsibility |
-|---|---|
-| examples/direct_rb5_teleop.py | Backward-compatible entry point |
-| control/direct_rb5/controller.py | Main dual-arm control loop |
-| control/direct_rb5/planning.py | Motion planning and bounded targets |
-| control/direct_rb5/transport.py | Recording and physical transport lifecycle |
-| control/direct_rb5/telemetry.py | Controller feedback and freshness monitoring |
-| control/direct_rb5/geometry.py | Headless MuJoCo clearance checks |
-| control/direct_rb5/configuration.py | DASL YAML loading and validation |
-| control/direct_rb5/profiles.py | Operating profiles and workspace selection |
-| control/direct_rb5/runtime.py | Hardware initialization and session orchestration |
-| control/direct_rb5/diagnostics.py | Nonblocking per-arm diagnostics |
-| control/direct_rb5/cli.py | Command-line interface |
-| control/direct_rb5/common.py | Shared constants and utilities |
-| validation/direct_rb5/benchmarks.py | BenchmarkSuite |
-| validation/direct_rb5/harness.py | Synthetic and mocked test harness |
-| validation/direct_rb5/regression.py | Controller regression tests |
-| validation/direct_rb5/configuration_tests.py | Configuration regression tests |
-
-The control and validation packages are located under src/dasl_rb5_sim/.
-
-## Hardware
+## Current working configuration
 
 | Component | Configuration |
 |---|---|
+| Branch | Dasl-arms-real |
+| Operating system | Ubuntu |
+| Python | 3.12 |
+| Package manager | uv |
 | Leader | RB-Y1 dual seven-joint leader |
-| Leader serial port | /dev/rby1_leader_arm |
-| Left follower | RB5-850 / CB06, 10.0.2.6 |
-| Right follower | RB5-850 / CB06, 10.0.2.7 |
-| Nominal control frequency | 50 Hz |
-| Nominal control period | 20 ms |
-| Mounting | Existing DASL connector-down transforms |
-| Environment | Ubuntu, Python 3.12, uv |
+| Left follower | RB5-850, CB06, 10.0.2.6 |
+| Right follower | RB5-850, CB06, 10.0.2.7 |
+| Leader port | /dev/rby1_leader_arm |
+| Dynamixel baud | 2,000,000 |
+| Default ready profile | Tim |
+| Collision checking | Native C++ MuJoCo geometry |
+| Workspace | Expanded |
+| Control frequency | 50 Hz |
+| Dual dispatch | Paired with serial fallback |
+| Dual send gap | 50 ms |
+| Gripper | MX-106 Protocol 2.0, ID 20 |
+| Left trigger | ID 129 |
 
-Both followers are monitored, including during single-arm operation.
+## 1. First-time installation
 
-## Installation
-
-Clone the dedicated branch:
+Install Git, uv and a C++17-capable compiler before proceeding.
 
 ```bash
+mkdir -p "$HOME/Desktop/Dev"
+cd "$HOME/Desktop/Dev"
+
 git clone --branch Dasl-arms-real --recurse-submodules \
     https://github.com/TimGabrielCodes/dasl-dual-arm-sim.git \
     dasl-arms-real
@@ -69,262 +44,350 @@ git clone --branch Dasl-arms-real --recurse-submodules \
 cd dasl-arms-real
 
 git submodule update --init --recursive
+
 uv sync --locked --dev --python 3.12
 ```
 
-From the repository root:
-
-```bash
-export PYTHONPATH=src:examples
-```
-
-The existing upstream submodules remain required:
+The two upstream submodules are required.
 
 - external/rb5-lunchbox-packing
 - external/rbpodo_ros2
 
-Keep their pinned revisions unchanged.
+Keep the pinned submodule revisions unchanged.
 
-## DASL configuration
+## 2. Updating an existing installation
 
-The local configuration file is configs/real.yaml.
-
-It centralizes:
-
-- Operating speed profiles
-- Acceleration and joint-speed ceilings
-- Timing parameters
-- Workspace dimensions
-- Leader serial settings
-- Follower controller addresses
-- Mounting configuration references
-- Diagnostic output frequency
-
-Taeuk's original real.yaml and robot.yaml remain upstream references.
-His planner, kinematics, leader filter, and configured joint limits are
-retained.
-
-Local motion profiles may lower existing ceilings but cannot exceed the
-upstream limits enforced by the controller.
-
-For this behavior-preserving refactor, timing, workspace, follower wiring,
-and geometry settings are locked to the published baseline. Changes to
-these parameters require separate implementation and validation.
-
-### Speed profiles
-
-| Parameter | Commissioning | Taeuk |
-|---|---:|---:|
-| Radial/vertical speed | 20 mm/s | 250 mm/s |
-| Tangential speed | 20 mm/s | 360 mm/s |
-| Acceleration | 100 mm/s² | 2500 mm/s² |
-| J1 speed cap | 20 deg/s | 75 deg/s |
-| J2-J6 speed caps | 20 deg/s | 60 deg/s |
-| Target lead ceiling | 2 mm | 14.4 mm |
-| Nominal frequency | 50 Hz | 50 Hz |
-
-These are requested ceilings, not guaranteed physical velocities.
-
-Command-line speed overrides remain supported within the configured caps.
-The commissioning profile also retains its supported environment overrides.
-
-### Workspace
-
-The DASL workspace remains independent of the upstream motion profile.
-
-The default rectangular mode uses startup-relative world-frame half-widths:
-
-- X: 150 mm
-- Y: 150 mm
-- Z: 50 mm
-
-The commissioning mode retains its Cartesian radius of at most 25 mm.
-
-The existing expanded workspace candidate retains the following bounds:
-
-| Axis | Lower | Upper |
-|---|---:|---:|
-| X | -1650 mm | 1650 mm |
-| Y | -1300 mm | 150 mm |
-| Z | -50 mm | 2550 mm |
-
-Expanded mode requires the Taeuk profile and an explicit joint-travel
-argument. Its configured maximum relative joint travel is 60 degrees.
-The normal relative joint-travel maximum is 20 degrees.
-
-These workspace bounds do not establish physically reachable or
-collision-free motion throughout the whole volume.
-
-### Timing
-
-The physical control loop retains the existing 50 Hz nominal frequency.
-
-- Nominal period: 20 ms
-- Controller telemetry freshness limit: 50 ms
-- Upstream send-gap threshold: 30 ms
-- Consecutive late-cycle limit: 3
-- Existing explicit dual-arm serial send-gap candidate: up to 60 ms
-- Existing opt-in paired dispatch candidate: up to 50 ms
-- Upstream individual submission limit: 30 ms
-
-Paired dispatch remains opt-in, with the existing serial fallback.
-The refactor does not introduce a higher physical control frequency.
-
-## Offline validation
-
-No robot or leader connection is required for these tests.
-
-### Regression suite
+Save any local work before updating.
 
 ```bash
+bash <<'UPDATE'
+set -euo pipefail
+
+cd "$HOME/Desktop/Dev/dasl-arms-real"
+
+if [ -n "$(git status --porcelain)" ]; then
+    echo "Local changes detected. Save them before updating."
+    exit 1
+fi
+
+git fetch origin
+git switch Dasl-arms-real
+git pull --ff-only origin Dasl-arms-real
+git submodule update --init --recursive
+
+uv sync --locked --dev --python 3.12
+UPDATE
+```
+
+## 3. Build the native collision checker
+
+Run this after installation or after updating the native source.
+
+```bash
+cd "$HOME/Desktop/Dev/dasl-arms-real"
+
 PYTHONPATH=src:examples uv run --no-sync python \
+    -m dasl_rb5_sim.safety.native_geometry
+```
+
+The native geometry implementation is located in
+`src/dasl_rb5_sim/safety/native_geometry.cpp`.
+
+The compiled library is cached locally.
+
+## 4. Offline regression tests
+
+These tests do not require physical robot movement.
+
+```bash
+cd "$HOME/Desktop/Dev/dasl-arms-real"
+
+DASL_TEST_NATIVE=1 PYTHONPATH=src:examples uv run --no-sync python \
     examples/direct_rb5_teleop.py --regression
 ```
 
-Expected: 109 tests pass.
-
-### Standard unittest discovery
+Run the native geometry regression separately.
 
 ```bash
-PYTHONPATH=src:examples uv run --no-sync python \
-    -m unittest discover -s tests -p 'test_direct_rb5*.py' -v
-```
+cd "$HOME/Desktop/Dev/dasl-arms-real"
 
-### Installed geometry regression
-
-```bash
-PYTHONPATH=src:examples uv run --no-sync python \
-    examples/direct_rb5_teleop.py --geometry-regression
-```
-
-Expected: the existing 318 collision pairs and successful checks at the
-recorded configurations.
-
-### Taeuk planner benchmark
-
-```bash
 PYTHONPATH=src:examples uv run --no-sync python \
     examples/direct_rb5_teleop.py \
-    --benchmark --profile taeuk --arm both \
-    --workspace rectangular --benchmark-cycles 100
+    --geometry-regression \
+    --native-geometry
 ```
 
-### Commissioning planner benchmark
+Both tests must complete successfully before commissioning.
+
+## 5. Hardware preparation
+
+Before starting physical teleoperation, verify the following.
+
+- Both RB5 controllers are initialized and idle.
+- Both controller IP addresses are reachable.
+- The leader is connected through /dev/rby1_leader_arm.
+- Both clutch buttons are released.
+- The workstation matches the configured collision geometry.
+- The robot workspaces are clear.
+- An operator has immediate access to the emergency stop.
+- Dynamixel Wizard and other serial control programs are closed.
+
+Check connectivity.
 
 ```bash
+ls -l /dev/rby1_leader_arm
+
+ping -c 3 10.0.2.6
+
+ping -c 3 10.0.2.7
+```
+
+### Important workstation limitation
+
+The automatic ready-positioning configuration currently assumes
+the supporting frame is installed and the physical tabletop is absent.
+
+The name `tabletop_ready` identifies the target joint configuration.
+
+Do not use this bare-frame startup configuration after installing
+the tabletop until the collision model and paths are revalidated.
+
+## 6. Read-only ready-pose validation
+
+Run this first during each setup or after changing the workstation.
+
+```bash
+cd "$HOME/Desktop/Dev/dasl-arms-real"
+
 PYTHONPATH=src:examples uv run --no-sync python \
-    examples/direct_rb5_teleop.py \
-    --benchmark --profile commissioning --arm both \
-    --benchmark-cycles 100
+    -u examples/direct_rb5_teleop.py --ready
 ```
 
-Both benchmarks use synthetic feedback and recording transports.
+This checks the current follower positions and the sampled
+ready-positioning paths without requesting physical transmission.
 
-## Live recording-only operation
+Expected completion message:
 
-Recording-only is the default. It reads controller and leader telemetry,
-but does not transmit follower motion commands.
+```text
+Read-only validation complete
+```
+
+Resolve any reported fault before proceeding.
+
+## 7. MAIN LAUNCH COMMAND — Dual-arm physical teleoperation
+
+This is the normal launch command for the DASL demonstration.
+
+**This command can move both physical robots.**
 
 ```bash
-PYTHONPATH=src:examples uv run --no-sync python -u \
-    examples/direct_rb5_teleop.py \
-    --profile taeuk \
-    --arm both \
-    --workspace rectangular \
-    --check-clearance
+cd "$HOME/Desktop/Dev/dasl-arms-real"
+
+PYTHONPATH=src:examples uv run --no-sync python \
+    -u examples/direct_rb5_teleop.py --ready --transmit
 ```
 
-Arm selection supports left, right, and both.
+The launcher automatically selects the following configuration.
 
-Single-arm operation retains peer monitoring. The other arm's clutch
-must remain released.
+- Tim motion profile
+- Both RB5 followers
+- Automatic ready-pose verification
+- Expanded Cartesian workspace
+- Native C++ collision checking
+- Paired physical dispatch
+- 50 ms dual send-gap setting
+- Configured joint and Cartesian limits
 
-## Physical operation
+No additional motion-profile flags are required.
 
-The original physical entry point and launch arguments remain compatible
-with feature/dual-arm-robust.
+### Startup sequence
 
-Physical transmission requires the explicit --transmit flag, the Taeuk
-profile, the existing geometry and controller checks, and operator
-confirmation.
+1. Read the current positions of both followers.
+2. Validate the initial configuration.
+3. Validate the sequential ready-positioning paths.
+4. Request `MOVE` if positioning is necessary.
+5. Position the left arm if required.
+6. Verify its position and settling.
+7. Position the right arm if required.
+8. Verify both final positions.
+9. Perform the teleoperation arming checks.
+10. Request `ARM` before physical teleoperation.
 
-Use the previously established lab launch configuration for the selected
-arms and workspace. Review the effective startup configuration before
-confirming physical operation.
+An arm already within the configured ready tolerance is skipped.
 
-No separate approval-envelope JSON file is required by this entry point.
-The existing ARM confirmation and controller fault checks are retained.
+Declining ARM leaves any completed ready-positioning movement in place.
 
-The current revision must undergo supervised physical validation before
-being treated as a replacement for the previous working branch.
+### Operator controls
 
-## Diagnostics
+- Hold the left clutch to control the left follower.
+- Hold the right clutch to control the right follower.
+- Hold both clutches for simultaneous movement.
+- Release the clutches to stop requesting motion.
+- Press Ctrl+C for normal shutdown.
 
-Per-arm diagnostic output retains:
+Confirm that the selected physical stops are acknowledged and the
+followers return to idle before leaving the workstation.
 
-- Measured and proposed TCP
-- Left and right clutch state
-- Tracking error and telemetry age
-- Motion gate and clearance status
-- Planning and geometry computation times
-- Geometry call count
-- Feedback refresh time
-- Send gap and consecutive late cycles
-- Serial or paired dispatch mode
-- Stream lifecycle phase
-- Collision history
-- Submission counters
+Use the physical emergency stop when immediate intervention is required.
 
-The default diagnostics frequency remains 5 Hz.
+## 8. Standalone left gripper
 
-A successful SDK submission does not prove that the commanded motion
-was physically executed.
+The standalone gripper uses Taeuk's GripperWorker adapted for
+the shared RB-Y1 Dynamixel bus.
 
-If a controller, collision, tracking, or timing fault occurs, investigate
-the cause rather than bypassing the relevant check.
-
-## Collision and geometry assets
-
-The existing DASL collision model, mounting transforms, workspace
-implementation, and pinned upstream assets are retained.
-
-MuJoCo is used for headless geometry checks. No follower physics
-simulation or viewer is required by the physical controller.
-
-This refactor makes no changes to the existing collision model.
-
-## Validation record
-
-Recorded on December 30, 2026.
-
-| Test | Result |
+| Parameter | Value |
 |---|---|
-| Controller and configuration regression | 109/109 passed |
-| Standard unittest discovery | 109/109 passed |
-| Existing collision pairs | 318 |
-| Paired mock integration | 30/30 cycles |
-| Paired integration P95 | 6.963 ms |
-| Paired integration maximum | 7.398 ms |
-| Taeuk benchmark | Passed; zero late cycles and faults |
-| Commissioning benchmark | Passed; zero late cycles and faults |
-| Physical servo commands during validation | 0 |
+| Motor | MX-106 Protocol 2.0 |
+| Motor ID | 20 |
+| Trigger | Left |
+| Trigger ID | 129 |
+| Baud rate | 2,000,000 |
+| Open position | 2244 ticks |
+| Closed position | 4055 ticks |
+| Serial port | /dev/rby1_leader_arm |
 
-Recorded geometry performance:
+The gripper and leader arms share the same U2D2 adapter.
 
-| Joint sweep | Median | P95 | Maximum |
-|---|---:|---:|---:|
-| 0.05 deg | 0.959 ms | 1.105 ms | 1.253 ms |
-| 0.20 deg | 1.971 ms | 2.185 ms | 2.416 ms |
-| 0.50 deg | 3.943 ms | 4.111 ms | 4.174 ms |
+**Stop the arm teleoperation process and close Dynamixel Wizard
+before running the standalone gripper controller.**
 
-These results are offline measurements at the tested configurations.
-They do not establish complete workspace coverage, physical stop
-performance, physical network timing, or safety certification.
+Keep hands clear of the jaws and test with an empty gripper.
 
-## Branch strategy
+```bash
+cd "$HOME/Desktop/Dev/dasl-arms-real"
 
-- feature/dual-arm-robust: previous working dual-arm implementation.
-- Dasl-arms-real: modular controller and DASL configuration.
+PYTHONPATH=src:examples uv run --no-sync python \
+    -u examples/trigger_20.py
+```
 
-Future timing, frequency, and motion-quality experiments should be
-validated independently of the structural refactor.
+### Gripper operation
+
+1. Release the left trigger.
+2. Confirm the detected gripper position.
+3. Type `GRIP` to enable the gripper.
+4. Slowly pull the left trigger to the displayed catch value.
+5. Wait for the following-mode confirmation.
+6. Pull the trigger to open the gripper.
+7. Release the trigger to close the gripper.
+8. Press Ctrl+C to terminate.
+
+Verify the shutdown result.
+
+```text
+Shutdown (torque, mode): (0, 3)
+```
+
+The standalone gripper controller does not command either RB5 arm.
+
+Simultaneous arm and gripper operation has not yet been integrated.
+
+## 9. Configuration
+
+The main configuration file is `configs/real.yaml`.
+
+### Tim teleoperation profile
+
+| Parameter | Value |
+|---|---|
+| Maximum TCP speed | 250 mm/s |
+| Maximum tangential speed | 360 mm/s |
+| Maximum acceleration | 2500 mm/s² |
+| Joint speed caps | 75, 60, 60, 60, 60, 60 deg/s |
+| Maximum target lead | 14.4 mm |
+| Joint travel envelope | 60 degrees |
+| Control period | 20 ms |
+| Paired send gap | 50 ms |
+
+### Automatic ready positioning
+
+| Parameter | Value |
+|---|---|
+| Selected pose | tabletop_ready |
+| Joint speed | 42 deg/s |
+| Joint acceleration | 60 deg/s² |
+| Position tolerance | 0.5 degrees |
+| Settling time | 3 seconds |
+| Timeout | 90 seconds |
+| Movement order | Left then right |
+
+Actual motion also depends on the controller's configured speed scaling.
+
+## 10. Architecture
+
+| Path | Responsibility |
+|---|---|
+| examples/direct_rb5_teleop.py | Main entry point |
+| examples/trigger_20.py | Standalone gripper controller |
+| configs/real.yaml | Operating configuration |
+| src/dasl_rb5_sim/control/direct_rb5/ | Teleoperation runtime |
+| src/dasl_rb5_sim/control/direct_rb5/ready_pose.py | Ready-positioning sequence |
+| src/dasl_rb5_sim/control/direct_rb5/ready_path.py | Sampled path validation |
+| src/dasl_rb5_sim/control/direct_rb5/ready_driver.py | Ready-positioning driver |
+| src/dasl_rb5_sim/safety/native_geometry.cpp | Native geometry implementation |
+| src/dasl_rb5_sim/safety/native_geometry.py | Native geometry interface |
+| src/dasl_rb5_sim/validation/direct_rb5/ | Regression and performance tests |
+| external/rb5-lunchbox-packing/ | Taeuk's upstream implementation |
+
+## 11. Troubleshooting
+
+### Leader port unavailable
+
+```bash
+ls -l /dev/serial/by-id/
+ls -l /dev/rby1_leader_arm
+```
+
+Check the USB connection and local udev configuration.
+
+### Native geometry compilation failure
+
+```bash
+g++ --version
+
+cd "$HOME/Desktop/Dev/dasl-arms-real"
+
+PYTHONPATH=src:examples uv run --no-sync python \
+    -m dasl_rb5_sim.safety.native_geometry
+```
+
+### Consecutive late send-gap cycles
+
+Verify that the main launch command was used and that paired
+dispatch and native geometry are selected.
+
+Inspect the timing diagnostics and system load before restarting.
+
+Keep the timing watchdog enabled.
+
+### Collision or ready-positioning failure
+
+Inspect the reported geometry, physical workstation and controller
+state before attempting another launch.
+
+Do not bypass collision checks or controller faults.
+
+### Additional command-line options
+
+```bash
+cd "$HOME/Desktop/Dev/dasl-arms-real"
+
+PYTHONPATH=src:examples uv run --no-sync python \
+    examples/direct_rb5_teleop.py --help
+```
+
+## 12. Development status
+
+| Capability | Status |
+|---|---|
+| Dual-arm teleoperation | Implemented |
+| Tim motion profile | Implemented |
+| Expanded workspace | Implemented |
+| Native C++ geometry | Implemented |
+| Paired dispatch | Implemented |
+| Automatic ready positioning | Implemented |
+| Standalone left gripper | Physically tested |
+| Combined arm and gripper control | Pending integration |
+| Right gripper | Pending commissioning |
+
+Run the offline and read-only checks on every new workstation
+before physical operation.

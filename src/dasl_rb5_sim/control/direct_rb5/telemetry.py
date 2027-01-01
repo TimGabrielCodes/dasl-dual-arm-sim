@@ -112,6 +112,19 @@ class ReadOnlyPair:
                                   tcp_ref=vector(d.tcp_ref, 6),
                                   collision_history=(strict_int(
                                       d.op_stat_self_collision, "op_stat_self_collision") >> 2) & 3)
+                if getattr(self, "positioning", False):
+                    if d.init_error or d.task_state != 1:
+                        raise RuntimeError(
+                            f"init={d.init_error}, task={d.task_state}"
+                        )
+
+                    check_observation(
+                        side,
+                        obs,
+                        received,
+                        active=obs.robot_state == 3,
+                    )
+
                 self._store(side, obs)
                 self.stop.wait(0.005)
         except Exception as exc:

@@ -167,17 +167,23 @@ class BenchmarkSuite:
         return 1 if failed else 0
 
     @staticmethod
-    def geometry_regression():
+    def geometry_regression(*, native=False):
         """Exercise the installed headless collision model without network or serial I/O."""
         root = repo_root()
         _, rotations = mounts(root / real_config()["geometry"]["mounts"])
         guard = HeadlessClearance(rotations)
+
+        if native:
+            guard.enable_native()
         q = {"left": [197.32, -63.52, -79.95, 52.77, -31.8, 247.95],
              "right": [153.62, 65.97, 81.43, -66.68, 154.57, 1.5]}
         obs = {s: SimpleNamespace(q=np.array(q[s])) for s in SIDES}
         print("HEADLESS GEOMETRY REGRESSION — recorded poses; no hardware I/O")
         print(f"Existing collision pairs: {len(guard.gate.pairs)}")
         guard.validate(obs, {})
+
+        if native:
+            guard.reference_gate.validate_pair({})
         print("Measured state: clearance passed in the model")
         # Small joint increments for smoke/timing only, not actual servo targets.
         for size in (0.05, 0.2, 0.5):

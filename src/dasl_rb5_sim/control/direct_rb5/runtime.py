@@ -44,7 +44,14 @@ def load_live(profile, leader_port=CONFIG["leader"]["port"], *,
                            wrist=wrists[side]), p.copy(), R[side], leader_to_world=L)
     def idle(side, angles):
         update_leader_filter(filters[side], wrists[side], angles)
-    clearance = HeadlessClearance(R) if physical or check_clearance or workspace == "expanded" else None
+    clearance = (
+        HeadlessClearance(
+            R,
+            joint_limits=settings.safety.joint_limit_deg,
+        )
+        if physical or check_clearance or workspace == "expanded"
+        else None
+    )
     return (settings, models, Watch(settings.safety), limits,
             workspace_factory(R, profile, workspace), hand, idle,
             ReadOnlyPair(CompleteChannel, ARM_IPS, physical=physical),
@@ -55,9 +62,51 @@ def load_live(profile, leader_port=CONFIG["leader"]["port"], *,
 def live(profile, debug_hz=CONFIG["diagnostics"]["frequency_hz"], leader_port=CONFIG["leader"]["port"], *,
          arm="both", physical=False, workspace="rectangular",
          check_clearance=False, dual_send_gap_ms=None, record_timing=None,
-         paired_dispatch=False):
+         paired_dispatch=False, parallel_geometry=False, single_geometry_worker=False, ready=False, native_geometry=False):
 
     selected_sides(arm)
+
+    if ready and (
+        not isinstance(profile, ReferenceProfile)
+        or not profile.expanded_workspace
+        or profile.joint_travel_deg != CONFIG[
+            "workspace"
+        ]["expanded_joint_travel_max_deg"]
+    ):
+        raise ValueError(
+            "Ready mode requires the configured expanded Tim envelope"
+        )
+
+    native_geometry = native_geometry or ready
+
+    if native_geometry and (
+        arm != "both"
+        or parallel_geometry
+        or single_geometry_worker
+        or physical and not paired_dispatch
+    ):
+        raise ValueError(
+            "Invalid native dual dispatch configuration"
+        )
+
+    if ready and (
+        arm != "both"
+        or workspace != "expanded"
+        or parallel_geometry
+        or single_geometry_worker
+        or not check_clearance
+        or physical and (
+            not paired_dispatch
+            or dual_send_gap_ms != CONFIG["timing"]["paired_send_gap_ms"]
+        )
+    ):
+        raise ValueError("Invalid ready mode")
+    if single_geometry_worker and (
+        physical or parallel_geometry or not check_clearance
+    ):
+        raise ValueError(
+            "single geometry worker is recording-only with clearance"
+        )
     if paired_dispatch and (not physical or arm != "both"):
         raise ValueError("paired dispatch candidate requires physical dual mode")
 
@@ -86,17 +135,65 @@ def live(profile, debug_hz=CONFIG["diagnostics"]["frequency_hz"], leader_port=CO
         workspace=workspace,
         check_clearance=check_clearance,
     )
+    if native_geometry:
+        clearance.enable_native()
+
+        print(
+            f"Paired dispatch requested={paired_dispatch}, "
+            f"dual gap ms={dual_send_gap_ms}",
+            flush=True,
+        )
+
     print_profile(profile, limits, physical=physical, workspace=workspace,
                   clearance=clearance is not None, settings=settings,
                   arm=arm, dual_send_gap_ms=dual_send_gap_ms,
                   record_timing=record_timing)
     print(f"Arm selection: {arm.upper()} | both followers monitored")
     loop = None
+    parallel_guard = None
     lifecycle = None
     output = None
     worst = 0.
     record_cycles = record_nominal_misses = 0
     try:
+        if ready:
+            from .ready_pose import prepare, require
+
+            pair.positioning = True
+
+            if not physical:
+                pair.start()
+                pair.latest(wait=True)
+
+                prepare(
+                    pair,
+                    clearance,
+                    settings,
+                    False,
+                    None,
+                )
+                return
+
+        if single_geometry_worker:
+            from .geometry_workers import SingleWorkerGeometry
+            parallel_guard = SingleWorkerGeometry(clearance)
+            clearance = parallel_guard
+            print(
+                "Geometry: one dedicated serial sweep worker ready",
+                flush=True
+            )
+        elif parallel_geometry:
+            if arm != "both" or clearance is None:
+                raise ValueError(
+                    "parallel geometry requires both arms and clearance"
+                )
+            from .geometry_workers import ParallelGeometry
+            parallel_guard = ParallelGeometry(clearance)
+            clearance = parallel_guard
+            print(
+                "Geometry: three dedicated sweep workers ready",
+                flush=True,
+            )
         print(f"Opening RB-Y1 leader: {leader_port}", flush=True)
         leader.open()
         leader.start()
@@ -104,8 +201,63 @@ def live(profile, debug_hz=CONFIG["diagnostics"]["frequency_hz"], leader_port=CO
         print(f"RB-Y1 connected: frame {first.seq}", flush=True)
         pair.start()
         startup = pair.latest(wait=True)
+
+        if ready:
+            preflight = DirectLoop(
+                settings,
+                models,
+                watch,
+                limits,
+                startup,
+                ws,
+                hand,
+                idle,
+                profile=profile,
+                arm=arm,
+                workspace=workspace,
+                clearance=clearance,
+            )
+
+            def released():
+                if any(
+                    preflight._check_frame(
+                        leader.latest()
+                    ).values()
+                ):
+                    raise RuntimeError(
+                        "Release both clutches during positioning"
+                    )
+
+            released()
+
+            targets = prepare(
+                pair,
+                clearance,
+                settings,
+                True,
+                released,
+            )
+
+            if targets is None:
+                print("Positioning cancelled")
+                return
+
+            preflight.close()
+            pair.positioning = False
+
+            def verify(obs):
+                require(
+                    {s: obs[s].q for s in SIDES},
+                    targets,
+                    CONFIG["startup"]["tolerance_deg"],
+                )
+
+            startup = pair.latest()
+            verify(startup)
         if physical:
             review = pair.begin_collision_review()
+            if ready:
+                verify(review)
             retained = {s: o.collision_history for s, o in review.items()
                         if o.collision_history}
             if retained:
@@ -138,6 +290,8 @@ def live(profile, debug_hz=CONFIG["diagnostics"]["frequency_hz"], leader_port=CO
             if any(pressed.values()):
                 raise RuntimeError("release both clutches before arming")
             clearance.validate(startup, {})
+            if native_geometry:
+                clearance.reference_gate.validate_pair({})
             if any(startup[s].robot_state != 1 for s in SIDES):
                 raise RuntimeError("both followers must be idle before arming")
             print("Read-only arming preflight:")
@@ -145,20 +299,26 @@ def live(profile, debug_hz=CONFIG["diagnostics"]["frequency_hz"], leader_port=CO
                 print(f"  {side.upper()} joints={np.round(startup[side].q,3)} "
                       f"FK residual={np.linalg.norm(loop.state[side].bias):.2f} mm")
             if not confirm_physical_startup(pair, review):
-                print("Cancelled; no hardware commands sent.")
+                print("Teleop cancelled after ready check" if ready else "Cancelled; no hardware commands sent.")
                 return
 
             refreshed = pair.latest()
+            if ready:
+                verify(refreshed)
             for side in SIDES:
                 check_observation(side, refreshed[side], time.monotonic())
                 if refreshed[side].robot_state != 1 or np.max(np.abs(refreshed[side].q-startup[side].q)) > .05:
                     raise RuntimeError(f"{side}: pose/state changed during operator confirmation")
             clearance.validate(refreshed, {})
+            if native_geometry:
+                clearance.reference_gate.validate_pair({})
             if any(loop._check_frame(leader.latest()).values()):
                 raise RuntimeError("release both clutches before arming")
             backends = {s: PhysicalBackend(RB5(ARM_IPS[s], settings.servo), s)
                         for s in selected_sides(arm)}
             current = pair.latest()
+            if ready:
+                verify(current)
             for side in SIDES:
                 check_observation(side, current[side], time.monotonic())
                 if np.max(np.abs(current[side].q-startup[side].q)) > .05:
@@ -181,7 +341,7 @@ def live(profile, debug_hz=CONFIG["diagnostics"]["frequency_hz"], leader_port=CO
         print("===== DASL DIRECT PHYSICAL CARTESIAN TELEOP =====")
         print("Planner: Taeuk | transport: " + ("RB5 physical; Taeuk limits and MuJoCo geometry gates"
               if physical else "recording only | physical transmission DISABLED"))
-        print("Automatic ready-pose movement: DISABLED")
+        print("Ready pose verified" if ready else "Automatic ready-pose movement: DISABLED")
         for side in SIDES:
             st = loop.state[side]
             print(f"{side.upper()} measured joints: {np.round(startup[side].q, 3)}")
@@ -278,7 +438,7 @@ def live(profile, debug_hz=CONFIG["diagnostics"]["frequency_hz"], leader_port=CO
                 if original_error is not None:
                     original_error.add_note(str(exc))
         for name, resource in (("loop", None if lifecycle is not None else loop), ("leader", leader), ("telemetry", pair),
-                               ("diagnostics", output)):
+                               ("diagnostics", output), ("geometry workers", parallel_guard)):
             if resource is None:
                 continue
             try:

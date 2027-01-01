@@ -12,14 +12,30 @@ class HeadlessClearance:
     This is an extra software check, not a safety-rated interlock or proof of
     separation during arbitrary asynchronous motion or stopping.
     """
-    def __init__(self, rotations):
+    def __init__(self, rotations, *, joint_limits=None):
+        if joint_limits is None:
+            from .profiles import upstream_settings
+            joint_limits = upstream_settings().safety.joint_limit_deg
+
+        caps = vector(joint_limits, 6)
+        self.joint_limits = caps.copy()
+        self.rotations = {
+            s: np.asarray(rotations[s], float).copy()
+            for s in SIDES
+        }
+
+        # Manufacturer ceiling sanity check.
+        # Operating limits come from Taeuk's settings.
+        if np.any(caps <= 0) or np.any(
+            caps > [360., 360., 165., 360., 360., 360.]
+        ):
+            raise ValueError("Invalid RB5 physical joint limits")
         import mujoco as mj
         from dasl_rb5_sim.scenes.aligned import make_scene
         from dasl_rb5_sim.scenes.dasl_workstation import DASLWorkstation
         from dasl_rb5_sim.safety.arm_monitor import ArmMonitor
         from dasl_rb5_sim.safety.collision import WorkstationMonitor
         from dasl_rb5_sim.safety.dual_envelope import GeometryGate
-        from dasl_rb5_sim.hardware.joint_coordinates import cb06_to_simulation_radians
         rig = DASLWorkstation()
         for side in SIDES:
             if not np.allclose(rotations[side], rig.rotation(side), atol=1e-8):
@@ -33,6 +49,30 @@ class HeadlessClearance:
                 or not all(np.all(model.jnt_limited[ids[s]]) for s in SIDES)
                 or not all(np.all(model.jnt_type[ids[s]] == mj.mjtJoint.mjJNT_HINGE) for s in SIDES)):
             raise RuntimeError("invalid follower collision-model joint mapping")
+        # Continuous CB06 coordinates are used only in this
+        # private headless collision model.
+        #
+        # Refuse unexpected model ranges rather than silently
+        # widening a custom collision model.
+        for side in SIDES:
+            if not np.allclose(
+                model.jnt_range[ids[side]],
+                [-3.14, 3.14],
+                rtol=0.,
+                atol=1e-7,
+            ):
+                raise RuntimeError(
+                    f"{side}: unexpected follower display ranges"
+                )
+
+        # Mirror the authoritative physical joint limits.
+        bounds = np.deg2rad(
+            np.column_stack((-caps, caps))
+        )
+
+        for side in SIDES:
+            model.jnt_range[ids[side]] = bounds
+
         # GeometryGate only needs this subset of the original scene and bridge.
         scene = SimpleNamespace(model=model, data=mj.MjData(model), pairs=pairs,
             arm_monitor=ArmMonitor(model, None),
@@ -40,15 +80,46 @@ class HeadlessClearance:
         bridge = SimpleNamespace(joint_ids=ids, qpos_addresses=addresses)
         self.scene, self.bridge = scene, bridge
         self.gate = GeometryGate(scene, bridge)
-        self.convert = cb06_to_simulation_radians
+    @staticmethod
+    def convert(q_deg):
+        # Preserve continuous raw CB06 joint coordinates.
+        return np.deg2rad(vector(q_deg, 6))
 
-    def validate(self, observations, increments):
+    def enable_native(self):
+        """Activate native MuJoCo sweeps on the existing scene."""
+
+        from dasl_rb5_sim.safety.native_geometry import NativeGeometryGate
+
+        native = NativeGeometryGate(
+            self.scene,
+            self.bridge,
+        )
+
+        if native.pairs != self.gate.pairs:
+            raise RuntimeError(
+                "Native geometry pairs differ from Python"
+            )
+
+        # Preserve the reference gate for arming cross-checks.
+        self.reference_gate = self.gate
+
+        # All subsequent swept validations use C++.
+        self.gate = native
+
+        print(
+            f"Geometry: NativeGeometryGate C++ | pairs={len(native.pairs)}",
+            flush=True,
+        )
+
+    def _seed(self, observations):
         for side in SIDES:
             q = self.convert(vector(observations[side].q, 6))
             jl = self.scene.model.jnt_range[self.bridge.joint_ids[side]]
             if np.any(q < jl[:, 0]) or np.any(q > jl[:, 1]):
                 raise RuntimeError(f"{side}: measured joints outside collision model limits")
             self.scene.data.qpos[self.bridge.qpos_addresses[side]] = q
+    def validate(self, observations, increments):
+        self._seed(observations)
         moving = {s: vector(dq, 6) for s, dq in increments.items()}
         if not moving:
             self.gate.validate_pair({})
